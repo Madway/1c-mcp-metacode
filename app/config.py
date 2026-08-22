@@ -38,9 +38,9 @@ class Settings(BaseSettings):
     embedding_float_fallback_on_no_data: bool = True
     # Optional distinct timeout for model info retrieval (falls back to embedding_timeout_seconds if None)
     embedding_model_info_timeout_seconds: Optional[float] = None
-    # Short bounded timeout for the startup vector-index dimension probe (restart repair path).
-    # Kept small so an unavailable/slow embedding endpoint cannot stall post-bootstrap startup.
-    embedding_startup_probe_timeout_seconds: float = 10.0
+    # Short bounded timeout for startup and scheduled recovery availability probes.
+    # Recovery probes run only while an embedding pipeline is failed/degraded.
+    embedding_startup_probe_timeout_seconds: float = 30.0
     # Project fingerprint cosine similarity threshold to avoid unnecessary reindexing
     embedding_fingerprint_cosine_threshold: float = 0.999
 
