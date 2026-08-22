@@ -15,9 +15,11 @@ if str(APP) not in sys.path:
 
 try:
     from graphdb import bsl_code_indexer
+    from graphdb.object_summary_pipeline import ObjectSummaryIndexer
     from graphdb.vector_indexer import VectorIndexer
     from incremental.scheduler import IncrementalLoadingScheduler
     from mcpsrv import index_status, server
+    from object_summary import coordinator
 except ImportError as exc:  # pragma: no cover - host without runtime deps
     raise unittest.SkipTest(f"runtime dependencies unavailable: {exc}") from exc
 
@@ -114,6 +116,31 @@ class IndexStatusFailurePathTests(unittest.TestCase):
 
         self.assertEqual(bsl_code_indexer.PhaseBOutcome.FAILED, outcome)
         self.assertEqual("provider_unavailable", indexer._status_error_code)
+
+    def test_object_summary_exception_publishes_failed_count(self) -> None:
+        indexer = ObjectSummaryIndexer(object())
+        with (
+            mock.patch(
+                "graphdb.object_summary_pipeline.settings.object_summary_enabled",
+                True,
+            ),
+            mock.patch.object(coordinator, "try_acquire", return_value=True),
+            mock.patch.object(coordinator, "release"),
+            mock.patch.object(
+                indexer,
+                "_start_owned",
+                new=mock.AsyncMock(side_effect=RuntimeError("private detail")),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            asyncio.run(indexer.start())
+
+        task = index_status.build_status_payload()["background_tasks"][
+            "OBJECT_SUMMARY"
+        ]
+        self.assertEqual("failed", task["status"])
+        self.assertEqual(1, task["failed"])
+        self.assertNotIn("private", str(task))
 
 
 if __name__ == "__main__":

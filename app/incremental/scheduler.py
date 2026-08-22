@@ -578,6 +578,13 @@ class IncrementalLoadingScheduler(threading.Thread):
                         embedding_availability=embedding_availability,
                     )
 
+            if getattr(self.settings_obj, "object_summary_enabled", False):
+                self._run_post_sync_object_summary_pass(
+                    state,
+                    report,
+                    embedding_availability=embedding_availability,
+                )
+
             # Актуализация статистики Web Console после успешного scheduled cycle,
             # изменившего Neo4j-граф. Только scheduled-режим: startup one-shot
             # (include_post_sync_embedding=False) не рефрешит — финальный refresh делает
@@ -1238,6 +1245,27 @@ class IncrementalLoadingScheduler(threading.Thread):
             asyncio.run(vi.run_routine_descriptions_pass(self.settings_obj.project_name))
         except Exception:
             logger.exception("Post-sync routine embedding re-pass failed")
+
+    def _run_post_sync_object_summary_pass(
+        self,
+        state: IncrementalLoadingState,
+        report: IncrementalReport,
+        *,
+        embedding_availability=None,
+    ) -> bool:
+        """Run bounded object-summary reconciliation outside scheduler_lock."""
+        try:
+            from object_summary.recoil import run_scheduled_object_summary_pass
+            stats = run_scheduled_object_summary_pass(
+                self.loader.driver,
+                state,
+                report,
+                embedding_availability=embedding_availability,
+            )
+            return bool(stats.hash_backfilled or stats.succeeded)
+        except Exception:
+            logger.exception("Post-sync object-summary pass failed")
+            return False
 
 
 def run_incremental_once(
