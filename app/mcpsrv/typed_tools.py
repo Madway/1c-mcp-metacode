@@ -26,6 +26,7 @@ from .resolvers import (
     _canon_leading_category,
     _resolve_config_name,
     _resolve_object_strictly,
+    default_base_config,
     normalize_qn_ref,
     parse_category_and_name,
     resolve_config,
@@ -100,6 +101,47 @@ def _fmt(results: list, max_n: int) -> str:
     return results_to_json(data, compact=True)
 
 
+_QN_TYPE_SEGMENTS = frozenset({
+    "Attribute", "TabularPart", "Resource", "Dimension", "Form", "Command",
+    "FormAttribute", "FormControl", "FormEvent", "FormEventAction", "Layout",
+    "Characteristic", "EnumValue", "UrlTemplate", "UrlMethod", "JournalGraph",
+    "AccountingFlag", "DimensionAccountingFlag", "PredefinedItem",
+})
+
+
+def _plain_ref_from_qn(qn: str) -> Optional[str]:
+    """БУХ_ПРОД/Cfg/Документы/X[/Attribute/Y] -> Документы.X[.Y]."""
+    if not qn or not isinstance(qn, str):
+        return None
+    parts = [p for p in qn.split("/") if p]
+    if len(parts) < 4:
+        return None
+    names = [p for p in parts[2:] if p not in _QN_TYPE_SEGMENTS]
+    return ".".join(names) if names else None
+
+
+def _inject_plain_refs(data: Any) -> Any:
+    if isinstance(data, list):
+        return [_inject_plain_refs(x) for x in data]
+    if not isinstance(data, dict):
+        return data
+    out = {k: _inject_plain_refs(v) for k, v in data.items()}
+    if "ref" not in out:
+        cat = out.get("category") or out.get("category_name") or out.get("owner_category")
+        name = out.get("name") or out.get("object") or out.get("object_name")
+        if cat and name:
+            out["ref"] = f"{cat}.{name}"
+        elif out.get("qualified_name"):
+            ref = _plain_ref_from_qn(str(out["qualified_name"]))
+            if ref:
+                out["ref"] = ref
+        elif out.get("owner_qn") and out.get("name"):
+            base = _plain_ref_from_qn(str(out["owner_qn"]))
+            if base:
+                out["ref"] = f"{base}.{out['name']}"
+    return out
+
+
 def _fmt_dict(
     data: Any,
     apply_compact_refs: bool = False,
@@ -107,7 +149,14 @@ def _fmt_dict(
     normalize_arrays_for_toon: bool = False,
     compact_property_names: bool = False,
     compact_section_kind_names: bool = False,
+    format: Optional[str] = None,
 ) -> str:
+    style = (format or "").strip().lower()
+    if style == "plain":
+        data = _inject_plain_refs(data)
+        apply_compact_refs = False
+    elif style == "compact":
+        apply_compact_refs = True
     fmt = (getattr(settings, "response_format", "json") or "json").lower()
     if fmt == "text":
         return json.dumps(data, ensure_ascii=False, indent=2)
@@ -119,6 +168,14 @@ def _fmt_dict(
             data = normalize_for_toon(data)
         return results_to_toon(data)
     return results_to_json(data, compact=True)
+
+
+def _lookup_config(loader, config: Optional[str], project_name: str) -> Optional[str]:
+    """Explicit config, otherwise the project's base configuration."""
+    resolved = resolve_config(loader, config, project_name)
+    if resolved:
+        return resolved
+    return default_base_config(loader, project_name)
 
 
 def _search_bsl_code_query_description() -> str:
@@ -472,7 +529,7 @@ def _shape_get_metadata_details_resolve_result(rows: list, *, lim: int, off: int
             node["qualified_name"] = qn
         node["name"] = row.get("name")
         node["config_name"] = row.get("config_name")
-        for opt in ("category", "object", "tabular"):
+        for opt in ("category", "object", "tabular", "guid"):
             if row.get(opt) is not None:
                 node[opt] = row.get(opt)
         if row.get("id"):
@@ -1501,6 +1558,10 @@ def _shape_get_metadata_result(
             group_index[key] = group
             object_groups.append(group)
         obj: Dict[str, Any] = {"name": name}
+        if category and name:
+            obj["ref"] = f"{category}.{name}"
+        if qn:
+            obj["qualified_name"] = qn
         if "adoption" in row and row.get("adoption") is not None:
             obj["adoption"] = row.get("adoption")
         group["objects"].append(obj)
@@ -1975,6 +2036,10 @@ def _shape_find_metadata_objects_result(
             group_index[key] = group
             object_groups.append(group)
         obj: Dict[str, Any] = {"name": name}
+        if category and name:
+            obj["ref"] = f"{category}.{name}"
+        if qn:
+            obj["qualified_name"] = qn
         if "adoption" in row and row.get("adoption") is not None:
             obj["adoption"] = row.get("adoption")
         if search_by == "description":
@@ -2011,6 +2076,7 @@ def get_metadata(
     object_match: Optional[Literal["exact", "starts_with", "contains"]] = None,
     config: Optional[str] = None,
     only_adopted: bool = False,
+    format: Optional[Literal["plain", "compact"]] = "plain",
     limit: Optional[int] = None,
     offset: Optional[int] = None,
     project_name: Optional[str] = None,
@@ -2036,10 +2102,15 @@ Summary is not paged; page.truncated=true means the overview was capped.
     try:
         pn = _resolve_project(project_name)
         config_name = resolve_config(loader, config, pn)
+        if mode == "objects" and object_name and object_name.strip() and not config_name:
+            config_name = default_base_config(loader, pn)
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
         fetch_limit = lim + 1
+
+        def _out(data: Any) -> str:
+            return _fmt_dict(data, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
         if mode == "configurations":
             cypher = """
@@ -2050,7 +2121,7 @@ SKIP $offset LIMIT $limit
 """.strip()
             results = _run_query(loader, cypher, {"limit": fetch_limit, "offset": off}, pn)
             shaped = _shape_get_metadata_result(mode, results, lim=lim, off=off, pageable=True)
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _out(shaped)
 
         elif mode == "categories":
             cypher = f"""
@@ -2066,10 +2137,11 @@ SKIP $offset LIMIT $limit
                 params["config_name"] = config_name
             results = _run_query(loader, cypher, params, pn)
             shaped = _shape_get_metadata_result(mode, results, lim=lim, off=off, pageable=True)
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _out(shaped)
 
         elif mode == "objects":
-            has_extensions = bool(_run_query(
+            light_exact = bool(object_name and (object_match or "exact").lower() == "exact")
+            has_extensions = False if light_exact else bool(_run_query(
                 loader,
                 "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
                 {},
@@ -2077,7 +2149,7 @@ SKIP $offset LIMIT $limit
             ))
             if only_adopted and not has_extensions:
                 shaped = _shape_get_metadata_result(mode, [], lim=lim, off=off, pageable=True)
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _out(shaped)
 
             params = {"limit": fetch_limit, "offset": off}
             if config_name:
@@ -2169,7 +2241,7 @@ SKIP $offset LIMIT $limit
 
             results = _run_query(loader, cypher, params, pn)
             shaped = _shape_get_metadata_result(mode, results, lim=lim, off=off, pageable=True)
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _out(shaped)
 
         else:  # summary
             cypher = """
@@ -2183,7 +2255,7 @@ ORDER BY config_name, category
 """.strip()
             results = _run_query(loader, cypher, {"config_name": config_name}, pn)
             shaped = _shape_get_metadata_result(mode, results)
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _out(shaped)
 
     except ValueError as e:
         return f"Error: {e}"
@@ -2215,6 +2287,7 @@ def find_metadata_objects(
     min_score: Optional[float] = None,
     include_help_text: bool = False,
     config: Optional[str] = None,
+    format: Optional[Literal["plain", "compact"]] = "plain",
     limit: Optional[int] = None,
     offset: Optional[int] = None,
     project_name: Optional[str] = None,
@@ -2247,6 +2320,34 @@ For description search, include_help_text=true adds full help text; default fals
 
         mm = (search_match or "exact").lower()
 
+        def _emit(rows_in: list, sb: str, *, with_extensions: bool = False) -> str:
+            rows_out = _enrich_find_metadata_objects_context(loader, rows_in, pn, with_extensions)
+            shaped = _shape_find_metadata_objects_result(
+                sb, rows_out, lim=lim, off=off, include_help_text=include_help_text,
+            )
+            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
+
+        if search_by == "description":
+            if not search_text or not search_text.strip():
+                return "Error: search_text is required for search_by='description'."
+            text = search_text.strip()
+            if " " not in text and "\t" not in text:
+                exact_cfg = config_name or default_base_config(loader, pn)
+                exact_params: Dict[str, Any] = {"name": text}
+                exact_map = "project_name: $project_name, name: $name"
+                if exact_cfg:
+                    exact_params["config_name"] = exact_cfg
+                    exact_map += ", config_name: $config_name"
+                exact_rows = _run_query(loader, f"""
+MATCH (m:MetadataObject {{{exact_map}}})
+RETURN m.config_name AS config_name, m.category_name AS category,
+       m.name AS name, m.qualified_name AS qualified_name
+ORDER BY category
+SKIP $offset LIMIT $limit
+""".strip(), {**exact_params, "offset": off, "limit": lim + 1}, pn)
+                if exact_rows:
+                    return _emit(exact_rows, "description", with_extensions=False)
+
         has_extensions = bool(_run_query(
             loader,
             "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
@@ -2256,17 +2357,7 @@ For description search, include_help_text=true adds full help text; default fals
         adoption_col = ", adoption" if has_extensions else ""
         adopted_block = _ADOPTED_COLLECT if has_extensions else ""
 
-        def _emit(rows_in: list, sb: str) -> str:
-            rows_out = _enrich_find_metadata_objects_context(loader, rows_in, pn, has_extensions)
-            shaped = _shape_find_metadata_objects_result(
-                sb, rows_out, lim=lim, off=off, include_help_text=include_help_text,
-            )
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
-
         if search_by == "description":
-            if not search_text or not search_text.strip():
-                return "Error: search_text is required for search_by='description'."
-            text = search_text.strip()
             cats = [c.strip() for c in (categories or []) if isinstance(c, str) and c.strip()]
             # Validate category count after canonicalize/dedupe (before embedding round-trip).
             cats_canon = canon_categories(cats) if cats else []
@@ -2317,7 +2408,7 @@ For description search, include_help_text=true adds full help text; default fals
                             for r in rows:
                                 if isinstance(r, dict):
                                     r["adoption"] = adoption_map.get(r.get("qualified_name"), {"role": "none"})
-                    return _emit(rows, "description")
+                    return _emit(rows, "description", with_extensions=has_extensions)
                 except Exception as e:
                     logger.warning(f"Embedding description search failed, falling back: {e}")
 
@@ -2329,7 +2420,7 @@ For description search, include_help_text=true adds full help text; default fals
 
             ft_candidates = build_fulltext_query_candidates(text)
             if not ft_candidates:
-                return _emit([], "description")
+                return _emit([], "description", with_extensions=has_extensions)
 
             ft_params = {
                 "categories": cats_canon, "min_score": ms,
@@ -2363,7 +2454,7 @@ For description search, include_help_text=true adds full help text; default fals
                     "Metadata fallback: all fulltext candidates failed Lucene parse for %r (last: %s)",
                     text, last_parse_error,
                 )
-                return _emit([], "description")
+                return _emit([], "description", with_extensions=has_extensions)
 
             if has_extensions and results:
                 qns = [r["qualified_name"] for r in results if isinstance(r, dict) and r.get("qualified_name")]
@@ -2379,7 +2470,7 @@ For description search, include_help_text=true adds full help text; default fals
                     for r in results:
                         if isinstance(r, dict):
                             r["adoption"] = adoption_map.get(r.get("qualified_name"), {"role": "none"})
-            return _emit(results, "description")
+            return _emit(results, "description", with_extensions=has_extensions)
 
         if not search_text or not search_text.strip():
             return "Error: search_text is required."
@@ -2393,7 +2484,7 @@ For description search, include_help_text=true adds full help text; default fals
         cats_raw = [c.strip() for c in (categories or []) if isinstance(c, str) and c.strip()]
         cats_canon = canon_categories(cats_raw) if cats_raw else []
         if cats_raw and not cats_canon:
-            return _emit([], search_by)
+            return _emit([], search_by, with_extensions=has_extensions)
         params["cat_filter"] = cats_canon
         _cat_node = "(size($cat_filter) = 0 OR m.category_name IN $cat_filter)"
         _cat_call = "WITH *\nWHERE (size($cat_filter) = 0 OR category IN $cat_filter)\n"
@@ -2659,7 +2750,7 @@ SKIP $offset LIMIT $limit
 
         # Category filter is enforced inside Cypher (before SKIP/LIMIT) via $cat_filter.
         results = _run_query(loader, cypher, params, pn)
-        return _emit(results, search_by)
+        return _emit(results, search_by, with_extensions=has_extensions)
 
     except ValueError as e:
         return f"Error: {e}"
@@ -2687,6 +2778,8 @@ def get_metadata_object_structure(
     form_role: Optional[Literal["object", "group", "list", "picker", "group_picker"]] = None,
     default_form_only: Optional[bool] = None,
     config: Optional[str] = None,
+    include_extensions: bool = False,
+    format: Optional[Literal["plain", "compact"]] = "plain",
     limit: Optional[int] = None,
     offset: Optional[int] = None,
     project_name: Optional[str] = None,
@@ -2714,7 +2807,7 @@ Use element_name with element_match to filter elements by name.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = _lookup_config(loader, config, pn)
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -2722,7 +2815,7 @@ Use element_name with element_match to filter elements by name.
 
         secs = list(dict.fromkeys(s.lower() for s in sections)) if sections else ["overview"]
 
-        has_extensions = bool(_run_query(
+        has_extensions = bool(include_extensions) and bool(_run_query(
             loader,
             "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
             {},
@@ -2818,7 +2911,9 @@ LIMIT 1
 MATCH (m:MetadataObject {{name:$object_name, category_name:$category_name, project_name:$project_name{scope.metadata_map}}})-[:HAS_ATTRIBUTE]->(a:Attribute)
 {e_cond}
 {_adp}
-RETURN a.name AS name, a.qualified_name AS qualified_name, m.config_name AS config_name, m.qualified_name AS owner_qn{_adp_col}
+RETURN a.name AS name, a.qualified_name AS qualified_name, m.config_name AS config_name, m.qualified_name AS owner_qn,
+       coalesce(a.`Тип`, a.type, a.ValueType, a.`ТипЗначения`) AS type,
+       coalesce(a.`Синоним`, a.synonym, '') AS synonym{_adp_col}
 ORDER BY name
 SKIP $offset LIMIT $limit
 """.strip()
@@ -2855,7 +2950,9 @@ MATCH (m:MetadataObject {{name:$object_name, category_name:$category_name, proje
 MATCH (t)-[:HAS_ATTRIBUTE]->(a:Attribute)
 {e_cond}
 {_adp}
-RETURN a.name AS name, a.qualified_name AS qualified_name, m.config_name AS config_name, t.qualified_name AS owner_qn{_adp_col}
+RETURN a.name AS name, a.qualified_name AS qualified_name, m.config_name AS config_name, t.qualified_name AS owner_qn,
+       coalesce(a.`Тип`, a.type, a.ValueType, a.`ТипЗначения`) AS type,
+       coalesce(a.`Синоним`, a.synonym, '') AS synonym{_adp_col}
 ORDER BY name
 SKIP $offset LIMIT $limit
 """.strip()
@@ -3001,12 +3098,21 @@ SKIP $offset LIMIT $limit
             on = cat = ""
 
         if len(secs) == 1:
-            return _done(_fetch_sec(secs[0]))
+            rows = _fetch_sec(secs[0])
+            if secs[0] in ("attributes", "tabular_attributes"):
+                for r in rows:
+                    if isinstance(r, dict) and r.get("type") is not None:
+                        r["type"] = normalize_type_for_display(r.get("type"))
+            return _fmt_dict({secs[0]: rows}, apply_compact_refs=True, format=format)
 
         combined: Dict[str, list] = {}
         for s in secs:
             combined[s] = _fetch_sec(s)
-        return _fmt_dict(combined, apply_compact_refs=True)
+        for key in ("attributes", "tabular_attributes"):
+            for r in combined.get(key) or []:
+                if isinstance(r, dict) and r.get("type") is not None:
+                    r["type"] = normalize_type_for_display(r.get("type"))
+        return _fmt_dict(combined, apply_compact_refs=True, format=format)
 
     except ValueError as e:
         return f"Error: {e}"
@@ -4237,6 +4343,7 @@ def _register_get_metadata_details(mcp):
         owner_ref: Optional[str] = None,
         config: Optional[str] = None,
         include_help: Optional[bool] = False,
+        format: Optional[Literal["plain", "compact"]] = "plain",
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         project_name: Optional[str] = None,
@@ -4281,7 +4388,7 @@ include_help=true affects mode="properties" only.
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = _lookup_config(loader, config, pn)
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -4373,10 +4480,15 @@ WITH {carry},
                     spec = _MdTargetSpec(kind="MetadataObject", node_var="m",
                                          name_expr="m.name", config_expr="m.config_name",
                                          qn_expr="m.qualified_name",
-                                         extra={"category": "m.category_name"})
+                                         extra={
+                                             "category": "m.category_name",
+                                             "guid": "coalesce(m.meta_uuid, m.guid, '')",
+                                         })
                     adp, col = _adp("m", "MetadataObject", "m")
-                    mw = (f"MATCH (m:MetadataObject {{project_name:$project_name{scope.metadata_map}}})\n"
-                          "WHERE toLower(m.qualified_name) = toLower($qn)")
+                    mw = (
+                        "MATCH (m:MetadataObject {qualified_name:$qn, project_name:$project_name"
+                        f"{scope.metadata_map}}})"
+                    )
                     params["qn"] = resolved["qualified_name"]
                     return _arm(mw, spec, adp, col) + "\nLIMIT 1", params, True
 
@@ -4640,7 +4752,7 @@ SKIP $offset LIMIT $limit
 
                 results = _run_query(loader, cypher, params, pn)
                 shaped = _shape_get_metadata_details_resolve_result(results, lim=res_lim, off=res_off)
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             elif mode == "properties":
                 has_extensions = bool(_run_query(
@@ -4662,7 +4774,7 @@ SKIP $offset LIMIT $limit
                     )
                     return _fmt_dict(
                         shaped, apply_compact_refs=True, normalize_arrays_for_toon=True,
-                        compact_property_names=True,
+                        compact_property_names=True, format=format,
                     )
 
                 if ref_type == "guid":
@@ -5768,6 +5880,7 @@ def _register_search_bsl_routines(mcp):
         ]] = None,
         min_score: Optional[float] = None,
         config: Optional[str] = None,
+        format: Optional[Literal["plain", "compact"]] = "plain",
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         call_context_mode: Literal["none", "callees", "callers", "both"] = "none",
@@ -5799,18 +5912,25 @@ call_context_mode: "none" (default) | "callees" | "callers" | "both".
   Adds caller/callee context for found routines, capped by call_context_limit (default 5),
   scoped to the same config as the search.
 """
-        loader = _init_search_ready_loader()
+        name_exact = mode == "name" and (search_match or "exact").lower() == "exact"
+        loader = _init_loader() if name_exact else _init_search_ready_loader()
         if loader is None:
-            return ("Error: Neo4j database connection or BSL routine search index "
-                    "not available yet.")
+            return (
+                "Error: Neo4j database connection not available."
+                if name_exact
+                else "Error: Neo4j database connection or BSL routine search index "
+                "not available yet."
+            )
         try:
             pn = _resolve_project(project_name)
             config_name = resolve_config(loader, config, pn)
+            if name_exact and not config_name:
+                config_name = default_base_config(loader, pn)
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
 
-            has_extensions = bool(_run_query(
+            has_extensions = False if name_exact else bool(_run_query(
                 loader,
                 "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
                 {},
@@ -5840,6 +5960,7 @@ call_context_mode: "none" (default) | "callees" | "callers" | "both".
                 "r.id AS id, coalesce(r.config_name,'') AS config_name, "
                 "coalesce(r.owner_qn,'') AS owner_qn, "
                 "coalesce(r.owner_category,'') AS owner_category, "
+                "coalesce(r.signature,'') AS signature, "
                 "coalesce(r.file_path,'') AS file_path, coalesce(r.line,0) AS line"
             )
 
@@ -5958,7 +6079,7 @@ RETURN rid AS id,
                     shaped = _shape_search_bsl_routines_result(
                         mode, "description_service", rows, lim=lim, off=off, has_more=desc_has_more,
                     )
-                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
                 except Exception as e:
                     logger.warning("RoutineSearchService unavailable, falling back to fulltext: %s", e)
                     # Fallback: simple fulltext on doc_description.
@@ -5983,7 +6104,7 @@ RETURN rid AS id,
                     shaped = _shape_search_bsl_routines_result(
                         mode, "routine_fields", results, lim=lim, off=off,
                     )
-                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             # export is ignored in unused/exported (those modes enforce export themselves).
             # Fetch lim+1 for an exact has_more lookahead (LIMIT applied after ORDER BY).
@@ -6020,11 +6141,18 @@ RETURN rid AS id,
                         target, params["text"], "text",
                     )
                     source_cypher = substring_src.cypher
-                else:
-                    # exact / starts_with are index seeks on the range index already;
-                    # a leading-wildcard fulltext query would only slow them down.
+                elif mode == "name" and sm == "exact":
+                    # idx_routine_proj_name / idx_routine_name. name_norm is sparse
+                    # on the current calculated graph, so exact uses the raw name.
                     source_cypher = (
-                        f"MATCH (r:Routine)\nWHERE {apply_match_norm(field_norm, 'text', sm)}"
+                        "MATCH (r:Routine {project_name: $project_name, name: $text})\n"
+                        "WHERE true"
+                    )
+                else:
+                    # starts_with (and signature exact) stay on the *_norm range index.
+                    source_cypher = (
+                        f"MATCH (r:Routine {{project_name: $project_name}})\n"
+                        f"WHERE {apply_match_norm(field_norm, 'text', sm)}"
                     )
 
             elif mode == "unused":
@@ -6064,7 +6192,7 @@ RETURN rid AS id,
             shaped = _shape_search_bsl_routines_result(
                 mode, "routine_fields", results, lim=lim, off=off,
             )
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
         except ValueError as e:
             return f"Error: {e}"
@@ -6089,6 +6217,7 @@ def _register_get_bsl_routine_body(mcp):
         limit: Optional[int] = 1,
         offset: Optional[int] = None,
         config: Optional[str] = None,
+        format: Optional[Literal["plain", "compact"]] = "plain",
         project_name: Optional[str] = None,
     ) -> str:
         """Get BSL routine metadata and body text.
@@ -6102,13 +6231,18 @@ limit/offset page matching routines for name/signature searches.
 body_limit/body_offset read a large routine body in chunks.
 config scopes to one configuration or extension.
 """
-        loader = _init_search_ready_loader()
+        need_search = routine_ref_type == "signature"
+        loader = _init_search_ready_loader() if need_search else _init_loader()
         if loader is None:
-            return ("Error: Neo4j database connection or BSL routine search index "
-                    "not available yet.")
+            return (
+                "Error: Neo4j database connection or BSL routine search index "
+                "not available yet."
+                if need_search
+                else "Error: Neo4j database connection not available."
+            )
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = _lookup_config(loader, config, pn)
             scope = _scope(config_name)
             rref = (routine_ref or "").strip()
             if not rref:
@@ -6180,13 +6314,19 @@ LIMIT 1
 """.strip()
             elif routine_ref_type == "name":
                 params["rname"] = rref
-                owner_filter = "\n  AND r.owner_qn STARTS WITH ($project_name + '/')"
                 if owner_qn:
                     params["owner_qn"] = owner_qn
-                    owner_filter += "\n  AND r.owner_qn = $owner_qn"
-                cypher = f"""
-MATCH (r:Routine)
-WHERE r.name_norm = toLower($rname){owner_filter}{config_filter}
+                    cypher = f"""
+MATCH (r:Routine {{project_name:$project_name, owner_qn:$owner_qn, name:$rname}})
+WHERE true{config_filter}
+{owner_setup}
+RETURN {select_fields}
+ORDER BY id SKIP $offset LIMIT $limit
+""".strip()
+                else:
+                    cypher = f"""
+MATCH (r:Routine {{project_name:$project_name, name:$rname}})
+WHERE true{config_filter}
 {owner_setup}
 RETURN {select_fields}
 ORDER BY id SKIP $offset LIMIT $limit
@@ -6224,7 +6364,7 @@ ORDER BY id SKIP $offset LIMIT $limit
                 shaped = _shape_get_bsl_routine_body_result(
                     results, lim=max_rows, off=off, body_off=body_off, max_body=max_body,
                 )
-            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+            return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
         except ValueError as e:
             return f"Error: {e}"
@@ -6325,12 +6465,16 @@ def _normalize_search_bsl_routine_row(
         }
     else:
         module_context = {k: row.get(k) or "" for k in _SEARCH_BSL_MODULE_KEYS_ROUTINE_FIELDS}
+        owner_qn = row.get("owner_qn") or ""
+        module_context["owner"] = row.get("owner") or _plain_ref_from_qn(owner_qn) or ""
         routine_core = {
             "id": row.get("id"),
             "name": row.get("name") or "",
             "routine_type": row.get("routine_type") or "",
             "export": bool(row.get("export", False)),
             "directives": row.get("directives") or [],
+            "signature": row.get("signature") or "",
+            "file_path": row.get("file_path") or "",
             "line": row.get("line", 0),
         }
         scores = None
@@ -6518,9 +6662,15 @@ def _shape_get_bsl_modules_result(
         owner: Dict[str, Any] = {}
         for row in mr:
             if not owner:
+                oqn = row.get("owner_qn") or ""
+                ocat = row.get("owner_category") or ""
+                oname = row.get("owner_name") or ""
                 owner = {
                     "config_name": row.get("owner_config_name") or "",
-                    "owner_qn": row.get("owner_qn") or "",
+                    "owner_qn": oqn,
+                    "ref": (
+                        f"{ocat}.{oname}" if ocat and oname else _plain_ref_from_qn(oqn) or ""
+                    ),
                 }
             modules.append({
                 "name": row.get("name") or "",
@@ -6708,6 +6858,7 @@ def _register_get_bsl_modules(mcp):
         routine_name: Optional[str] = None,
         routine_name_match: Optional[Literal["exact", "starts_with", "contains"]] = None,
         config: Optional[str] = None,
+        format: Optional[Literal["plain", "compact"]] = "plain",
         limit: Optional[int] = None,
         offset: Optional[int] = None,
         project_name: Optional[str] = None,
@@ -6731,13 +6882,21 @@ owner_ref accepts: full qualified_name, "Category.Object" /
 
 Use routine_name/routine_name_match to filter routines.
 """
-        loader = _init_search_ready_loader()
+        need_search = (
+            mode in ("module_routines", "common_module_routines")
+            or bool(routine_name and str(routine_name).strip())
+        )
+        loader = _init_search_ready_loader() if need_search else _init_loader()
         if loader is None:
-            return ("Error: Neo4j database connection or BSL routine search index "
-                    "not available yet.")
+            return (
+                "Error: Neo4j database connection or BSL routine search index "
+                "not available yet."
+                if need_search
+                else "Error: Neo4j database connection not available."
+            )
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = _lookup_config(loader, config, pn)
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -6754,14 +6913,10 @@ Use routine_name/routine_name_match to filter routines.
                 "r.id AS id, coalesce(r.line,0) AS line"
             )
 
-            has_extensions = bool(_run_query(
-                loader,
-                "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
-                {},
-                pn,
-            ))
-            interception_col = ", interception" if has_extensions else ""
-            _icp = _routine_interception_block() if has_extensions else ""
+            # Light name lookups skip the host-wide extensions probe and interception.
+            has_extensions = False
+            interception_col = ""
+            _icp = ""
 
             if mode == "modules_of_owner":
                 if not owner_ref or not owner_ref.strip():
@@ -6769,17 +6924,18 @@ Use routine_name/routine_name_match to filter routines.
                 owner_qn = normalize_qn_ref(loader, owner_ref.strip(), pn, config_name)
                 params["owner_qn"] = owner_qn
                 cypher = f"""
-MATCH (o {{qualified_name:$owner_qn}})-[:HAS_MODULE]->(m:Module)
+MATCH (o:MetadataObject {{qualified_name:$owner_qn, project_name:$project_name}})-[:HAS_MODULE]->(m:Module)
 WHERE true{config_filter}
 RETURN coalesce(m.name,'') AS name, coalesce(m.module_type,'') AS module_type,
   coalesce(m.path,'') AS path, m.id AS id,
   coalesce(o.config_name, o.name) AS owner_config_name,
-  o.qualified_name AS owner_qn
+  o.qualified_name AS owner_qn,
+  o.category_name AS owner_category, o.name AS owner_name
 ORDER BY name, id SKIP $offset LIMIT $limit
 """.strip()
                 module_rows = _run_query(loader, cypher, params, pn)
                 shaped = _shape_get_bsl_modules_result("modules_of_owner", module_rows=module_rows)
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             if mode == "modules_by_owner_name":
                 if not owner_ref or not owner_ref.strip():
@@ -6801,7 +6957,7 @@ ORDER BY owner_name, name, id SKIP $offset LIMIT $limit
 """.strip()
                 module_rows = _run_query(loader, cypher, params, pn)
                 shaped = _shape_get_bsl_modules_result("modules_by_owner_name", module_rows=module_rows)
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             if mode == "module_routines":
                 rn_filter = ""
@@ -6846,7 +7002,7 @@ LIMIT 1
                         module_routines_variant="module_id",
                         requested_module_id=params["module_id"],
                     )
-                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                    return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
                 # Branch B: owner_ref (or module_ref as QN)
                 ref_val = (owner_ref or module_ref or "").strip()
@@ -6900,7 +7056,7 @@ LIMIT 1
                     owner_rows=owner_rows,
                     module_routines_variant="owner_ref",
                 )
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             if mode == "common_module_routines":
                 if not module_ref or not module_ref.strip():
@@ -6943,7 +7099,7 @@ RETURN coalesce(m.name,'') AS name,
                     routine_rows=routine_rows,
                     module_rows=module_rows,
                 )
-                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+                return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format)
 
             return f"Error: unknown mode='{mode}'."
 
@@ -7358,6 +7514,8 @@ def _register_inspect_metadata_object(mcp):
         detail: Literal["brief", "standard", "extended"] = "brief",
         limit_per_section: int = 10,
         config: Optional[str] = None,
+        include_extensions: bool = False,
+        format: Optional[Literal["plain", "compact"]] = "plain",
         project_name: Optional[str] = None,
     ) -> str:
         """First-step inventory tool: returns what data exists for a metadata object, optionally with limited lists per section.
@@ -7401,17 +7559,20 @@ and will not appear in usages/dependencies of any tool — known schema-loader l
             except (TypeError, ValueError):
                 return f"Error: invalid limit_per_section='{limit_per_section}'. Expected integer."
 
-            config_name = resolve_config(loader, config, pn)
+            config_name = _lookup_config(loader, config, pn)
             scope = _scope(config_name)
             load_bsl = bool(getattr(settings, "load_bsl_signatures", False))
             resolved = resolve_object_ref(loader, object_ref, pn, config_name)
             on, cat = resolved["name"], resolved["category_name"]
-            has_extensions = bool(_run_query(
+            has_extensions = bool(include_extensions) and bool(_run_query(
                 loader,
                 "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
                 {},
                 pn,
             ))
+            _Q2_SECTIONS = {"usages", "access", "subscriptions", "dependencies"}
+            need_q2 = bool(secs) and bool(_Q2_SECTIONS.intersection(secs))
+            need_bsl = bool(secs) and "bsl" in secs and load_bsl
             p_base: Dict[str, Any] = {
                 "object_name": on, "category_name": cat,
                 "object_qn": resolved.get("qualified_name", ""),
@@ -7450,7 +7611,15 @@ LIMIT 1
                     raise ValueError(f"MetadataObject '{object_ref}' not found.")
                 s = rows1[0]
 
-                q2 = f"""
+                soc = {
+                    "usage_paths_count": 0, "usage_objects_count": 0,
+                    "movements_count": 0, "roles_count": 0,
+                    "cond_roles_count": 0, "sub_count": 0,
+                }
+                if not need_q2:
+                    q2 = None
+                else:
+                    q2 = f"""
 MATCH (m:MetadataObject {{qualified_name: $object_qn, project_name: $project_name}})
 CALL {{
   WITH m
@@ -7505,15 +7674,12 @@ OPTIONAL MATCH (m)-[:HAS_EVENT_SUBSCRIPTION]->(es)
 RETURN usage_paths_count, usage_objects_count, movements_count,
        roles_count, cond_roles_count, count(es) AS sub_count
 """.strip()
-                rows2 = _run_query(loader, q2, p_base, pn)
-                soc = rows2[0] if rows2 else {
-                    "usage_paths_count": 0, "usage_objects_count": 0,
-                    "movements_count": 0, "roles_count": 0,
-                    "cond_roles_count": 0, "sub_count": 0,
-                }
+                    rows2 = _run_query(loader, q2, p_base, pn)
+                    if rows2:
+                        soc = rows2[0]
 
                 bsl: Dict[str, Any] = {}
-                if load_bsl:
+                if need_bsl:
                     q3 = f"""
 MATCH (m:MetadataObject {{qualified_name: $object_qn, project_name: $project_name}})
 WITH m
@@ -7589,18 +7755,18 @@ RETURN object_module_count, form_module_count,
                 if _include("subscriptions"):
                     sec_data["subscriptions"] = {"count": soc["sub_count"]}
                 if _include("bsl"):
-                    if load_bsl:
+                    if bsl:
                         sec_data["bsl"] = {
                             "available": True,
-                            "object_modules": bsl["object_module_count"],
-                            "form_modules": bsl["form_module_count"],
-                            "routines": bsl["routine_count"],
-                            "exported": bsl["exported_count"],
+                            "object_modules": bsl.get("object_module_count", 0),
+                            "form_modules": bsl.get("form_module_count", 0),
+                            "routines": bsl.get("routine_count", 0),
+                            "exported": bsl.get("exported_count", 0),
                         }
-                    else:
+                    elif requested_sections is not None and "bsl" in requested_sections:
                         sec_data["bsl"] = {
                             "available": False,
-                            "reason": "LOAD_BSL_SIGNATURES=false",
+                            "reason": "LOAD_BSL_SIGNATURES=false" if not load_bsl else "not requested on default card",
                         }
                 if _include("predefined"):
                     sec_data["predefined"] = {"count": s["predefined_count"]}
@@ -7657,6 +7823,7 @@ RETURN object_module_count, form_module_count,
                     "category": s["category"],
                     "config_name": s["config_name"],
                     "qualified_name": s["qualified_name"],
+                    "synonym": s.get("synonym", ""),
                     "sections": sec_data,
                 }
                 if next_actions:
@@ -7666,7 +7833,7 @@ RETURN object_module_count, form_module_count,
                         "sections=None returns this inventory card only (counts/flags). "
                         "Pass sections=[...] with detail='standard' or 'extended' for lists."
                     )
-                return _fmt_dict(card)
+                return _fmt_dict(card, format=format)
 
             def _build_detail(secs):
                 _DEP_REL_TYPES = [
@@ -7739,11 +7906,16 @@ LIMIT 1
 MATCH (m:MetadataObject {{qualified_name: $object_qn, project_name: $project_name}})-{rel_cl}
 {_adp}
 RETURN {ev}.name AS name, {ev}.qualified_name AS qualified_name,
-       m.config_name AS config_name, m.qualified_name AS owner_qn{_adp_col}
+       m.config_name AS config_name, m.qualified_name AS owner_qn,
+       coalesce({ev}.`Тип`, {ev}.type, {ev}.ValueType, {ev}.`ТипЗначения`) AS type,
+       coalesce({ev}.`Синоним`, {ev}.synonym, '') AS synonym{_adp_col}
 ORDER BY name SKIP $offset LIMIT $limit""".strip()
                             rows = _run_query(loader, q, p, pn)
                             if has_extensions:
                                 rows = _strip_null_adoption(rows)
+                            for r in rows:
+                                if isinstance(r, dict) and r.get("type") is not None:
+                                    r["type"] = normalize_type_for_display(r.get("type"))
                             out[sub] = rows
                         _adp_ta = _full_elem_adoption_block(
                             "a", "Attribute", "m, t, a",
@@ -7754,11 +7926,16 @@ ORDER BY name SKIP $offset LIMIT $limit""".strip()
 MATCH (m:MetadataObject {{qualified_name: $object_qn, project_name: $project_name}})-[:HAS_TABULAR_PART]->(t:TabularPart)-[:HAS_ATTRIBUTE]->(a:Attribute)
 {_adp_ta}
 RETURN t.name AS tabular_part, a.name AS name, a.qualified_name AS qualified_name,
-       m.config_name AS config_name, t.qualified_name AS owner_qn{_adp_col_ta}
+       m.config_name AS config_name, t.qualified_name AS owner_qn,
+       coalesce(a.`Тип`, a.type, a.ValueType, a.`ТипЗначения`) AS type,
+       coalesce(a.`Синоним`, a.synonym, '') AS synonym{_adp_col_ta}
 ORDER BY tabular_part, name SKIP $offset LIMIT $limit""".strip()
                         ta_rows = _run_query(loader, q_ta, p, pn)
                         if has_extensions:
                             ta_rows = _strip_null_adoption(ta_rows)
+                        for r in ta_rows:
+                            if isinstance(r, dict) and r.get("type") is not None:
+                                r["type"] = normalize_type_for_display(r.get("type"))
                         out["tabular_attributes"] = ta_rows
                         return out
 
@@ -8086,7 +8263,7 @@ ORDER BY name SKIP $offset LIMIT $limit
                 combined: Dict[str, Any] = {}
                 for sec in secs:
                     combined[sec] = _fetch_detail_sec(sec)
-                return _fmt_dict(combined, apply_compact_refs=True)
+                return _fmt_dict(combined, apply_compact_refs=True, format=format)
 
             if not secs:
                 return _build_card(None)

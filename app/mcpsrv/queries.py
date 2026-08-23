@@ -44,7 +44,9 @@ def apply_match(field_expr: str, param_name: str, mode: Optional[str] = "exact")
     elif mode == "contains":
         return f"toLower({field_expr}) CONTAINS toLower(${param_name})"
     else:
-        return f"toLower({field_expr}) = toLower(${param_name})"
+        # Bare equality keeps RANGE indexes (idx_metadataobject_name, …) usable.
+        # Case-insensitive exact belongs on a *_norm property via apply_match_norm.
+        return f"{field_expr} = ${param_name}"
 
 
 def apply_match_norm(field_expr: str, param_name: str, mode: Optional[str] = "exact") -> str:
