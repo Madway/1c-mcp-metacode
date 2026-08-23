@@ -562,6 +562,16 @@ class Settings(BaseSettings):
     object_summary_generation_attempts: int = 3
     object_summary_reconcile_batch_size: int = 500
     object_summary_regenerate_on_profile_version_change: bool = False
+    # Refresh existing summaries after incremental changes to their own
+    # metadata object hash. Create for missing paths is independent of this flag.
+    object_summary_regenerate_on_object_change: bool = False
+    # Scheduled recoil is deliberately bounded so LLM work cannot starve the
+    # next metadata cycle.
+    object_summary_scheduled_max_objects_per_pass: int = 20
+    object_summary_retry_max_failures: int = 3
+    object_summary_retry_base_delay_seconds: int = 3600
+    object_summary_retry_max_delay_seconds: int = 86400
+    object_summary_global_pause_seconds: int = 3600
 
     # Embedding workers for summary (use existing EMBEDDING_* for the embedding call itself)
     object_summary_embedding_workers: int = 4
