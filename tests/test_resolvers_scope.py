@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import sys
-import types
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 
@@ -13,15 +11,9 @@ APP = ROOT / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    fake_config = types.ModuleType("config")
-    fake_config.settings = SimpleNamespace(project_name="БУХ_ПРОД")
-    fake_config.onec_config_name = "БУХ_ПРОД"
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub  # noqa: E402
+
+ensure_config_stub(project_name="БУХ_ПРОД")
 
 from mcpsrv import resolvers  # noqa: E402
 

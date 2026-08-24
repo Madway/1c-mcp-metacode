@@ -426,7 +426,6 @@ def normalize_qn_ref(
         raise ValueError("Empty reference")
 
     project_prefix = (project_name or "").strip() + "/"
-    pinned_config = _effective_config(loader, project_name, config_name)
 
     # Already absolute QN
     if ref.startswith(project_prefix):
@@ -434,11 +433,6 @@ def normalize_qn_ref(
             config_prefix = project_prefix + config_name + "/"
             if not ref.startswith(config_prefix):
                 raise ValueError(f"QN {ref!r} does not belong to config {config_name!r}")
-        elif pinned_config:
-            config_prefix = project_prefix + pinned_config + "/"
-            # Allow explicit full QN of an extension even when default is base.
-            if not ref.startswith(project_prefix):
-                raise ValueError(f"QN {ref!r} does not belong to project {project_name!r}")
         rows = loader.execute_query_readonly(
             _QN_EXACT_CYPHER, {"ref": ref, "project_name": project_name},
         ) or []
@@ -456,6 +450,7 @@ def normalize_qn_ref(
             return ci_qn
         raise ValueError(f"Unknown owner_ref: {ref!r} not found in graph")
 
+    pinned_config = _effective_config(loader, project_name, config_name)
     ref = _canon_leading_category(ref)
 
     if pinned_config:

@@ -44,9 +44,17 @@ def apply_match(field_expr: str, param_name: str, mode: Optional[str] = "exact")
     elif mode == "contains":
         return f"toLower({field_expr}) CONTAINS toLower(${param_name})"
     else:
-        # Bare equality keeps RANGE indexes (idx_metadataobject_name, …) usable.
-        # Case-insensitive exact belongs on a *_norm property via apply_match_norm.
-        return f"{field_expr} = ${param_name}"
+        return f"toLower({field_expr}) = toLower(${param_name})"
+
+
+def apply_indexed_exact(field_expr: str, param_name: str) -> str:
+    """Bare equality for a deliberately selected, case-canonical indexed hot path.
+
+    Do not use this as the generic implementation of ``exact``. Public matching is
+    case-insensitive; callers using this helper must retry through a normalized or
+    case-insensitive predicate when the fast canonical seek returns no rows.
+    """
+    return f"{field_expr} = ${param_name}"
 
 
 def apply_match_norm(field_expr: str, param_name: str, mode: Optional[str] = "exact") -> str:

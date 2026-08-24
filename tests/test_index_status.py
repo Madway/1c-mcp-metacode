@@ -17,22 +17,16 @@ if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
 
-_HAS_RUNTIME_DEPS = True
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    _HAS_RUNTIME_DEPS = False
-    fake_config = types.ModuleType("config")
-    fake_config.settings = _settings_for_import = SimpleNamespace(
-        incremental_loading_enabled=True,
-        enable_routine_description_embedding=True,
-        enable_metadata_description_embedding=False,
-        enable_bsl_code_search=True,
-        object_summary_enabled=True,
-    )
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub  # noqa: E402
+
+_, _USING_CONFIG_STUB = ensure_config_stub(
+    incremental_loading_enabled=True,
+    enable_routine_description_embedding=True,
+    enable_metadata_description_embedding=False,
+    enable_bsl_code_search=True,
+    object_summary_enabled=True,
+)
+_HAS_RUNTIME_DEPS = not _USING_CONFIG_STUB
 
 
 from mcpsrv import index_status  # noqa: E402

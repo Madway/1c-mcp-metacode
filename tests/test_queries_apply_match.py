@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import sys
-import types
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,21 +10,20 @@ APP = ROOT / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    fake_config = types.ModuleType("config")
-    fake_config.settings = SimpleNamespace(query_default_limit=50, query_max_results=200)
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub  # noqa: E402
 
-from mcpsrv.queries import apply_match, apply_match_norm  # noqa: E402
+ensure_config_stub(query_default_limit=50, query_max_results=200)
+
+from mcpsrv.queries import apply_indexed_exact, apply_match, apply_match_norm  # noqa: E402
 
 
 class ApplyMatchTests(unittest.TestCase):
-    def test_exact_is_bare_equality(self) -> None:
+    def test_exact_keeps_case_insensitive_public_contract(self) -> None:
         pred = apply_match("m.name", "name", "exact")
+        self.assertEqual(pred, "toLower(m.name) = toLower($name)")
+
+    def test_indexed_exact_is_explicit_bare_equality(self) -> None:
+        pred = apply_indexed_exact("m.name", "name")
         self.assertEqual(pred, "m.name = $name")
         self.assertNotIn("toLower(", pred)
 

@@ -511,14 +511,21 @@ TOOL_RETURN_DOCS: Dict[str, Dict[str, Any]] = {
                 "case": 'mode="paths"',
                 "shape": "object{page, paths}",
                 "fields": [
-                    field("page", "object", "Метаданные пагинации: {limit, offset, returned, has_more, next_offset?}. returned считает пути."),
+                    field("page", "object", "Метаданные пагинации: {limit, offset, returned, has_more, next_offset?, count?}. count — полное число путей, не размер страницы."),
                     field("paths", "array<object>", "Найденные 1С-пути использования."),
-                    field("paths[].target_config_name", "string", "Конфигурация целевого объекта."),
-                    field("paths[].target_qn", "string", "Полный путь целевого объекта."),
+                    field("paths[].ref", "string", "Короткий путь: Документы.АктОРасхождениях.Контрагент."),
+                    field("paths[].path", "string", "Тот же путь без секций .Реквизиты./.ТабличныеЧасти."),
+                    field("paths[].kind", "string", "attribute / tabular_attribute / dimension / resource / …"),
+                    field("paths[].type", "string", "Тип поля-потребителя, например СправочникСсылка.Контрагенты."),
                     field("paths[].config_name", "string", "Конфигурация объекта, где найдено использование."),
-                    field("paths[].path", "string", "Путь свойства/элемента, через который найдено использование."),
+                    field("paths[].qualified_name", "string", "Полный путь элемента-потребителя."),
                 ],
             },
+        ],
+        "notes": [
+            "Без config запрос ограничен базовой конфигурацией; include_extensions=true включает базу и расширения.",
+            "Явный config имеет приоритет над include_extensions и ограничивает target и consumers одной конфигурацией.",
+            "В paths конфигурация потребителя передаётся как config_name; objects/register_movements дополнительно возвращают is_extension и adoption там, где они доступны.",
         ],
     },
     "get_metadata_element_type": {
@@ -2055,10 +2062,13 @@ TOOL_EXAMPLE_DOCS: Dict[str, List[Dict[str, Any]]] = {
             ],
         }},
         {"case": 'mode="paths"', "json": {
-            "page": {"limit": 100, "offset": 0, "returned": 1, "has_more": False},
+            "page": {"limit": 100, "offset": 0, "returned": 1, "has_more": False, "count": 1},
             "paths": [
-                {"target_config_name": "КонфигурацияЗУП", "target_qn": "Проект_ЗУП/КонфигурацияЗУП/Справочники/Сотрудники",
-                 "config_name": "КонфигурацияЗУП", "path": "Документы.ДокументРасчета.ТабличныеЧасти.Строки.Реквизиты.Сотрудник"}
+                {"ref": "Документы.ДокументРасчета.Строки.Сотрудник",
+                 "path": "Документы.ДокументРасчета.Строки.Сотрудник",
+                 "kind": "tabular_attribute", "type": "СправочникСсылка.Сотрудники",
+                 "config_name": "КонфигурацияЗУП",
+                 "qualified_name": "Проект_ЗУП/КонфигурацияЗУП/Документы/ДокументРасчета/TabularPart/Строки/Attribute/Сотрудник"}
             ],
         }},
         {"case": 'Максимальный объем: mode="register_movements" или paths с максимальным limit', "json": {

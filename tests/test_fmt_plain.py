@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import json
 import sys
-import types
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 
@@ -14,41 +12,18 @@ APP = ROOT / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    fake_config = types.ModuleType("config")
-    fake_config.settings = SimpleNamespace(
-        response_format="json",
-        response_compact_refs=True,
-        response_json_compact=True,
-        enable_debug=False,
-        query_default_limit=50,
-        query_max_results=200,
-        project_name="БУХ_ПРОД",
-    )
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub, ensure_neo4j_stubs  # noqa: E402
 
-# typed_tools pulls Neo4j + loader on import; stub them for unit tests.
-if "neo4j_loader" not in sys.modules:
-    fake_loader = types.ModuleType("neo4j_loader")
-
-    class _Dummy:  # noqa: D401
-        pass
-
-    fake_loader.Neo4jLoader = _Dummy
-    sys.modules["neo4j_loader"] = fake_loader
-
-if "neo4j" not in sys.modules:
-    fake_neo4j = types.ModuleType("neo4j")
-    fake_graph = types.ModuleType("neo4j.graph")
-    fake_graph.Node = type("Node", (), {})
-    fake_graph.Relationship = type("Relationship", (), {})
-    fake_neo4j.graph = fake_graph
-    sys.modules["neo4j"] = fake_neo4j
-    sys.modules["neo4j.graph"] = fake_graph
+ensure_config_stub(
+    response_format="json",
+    response_compact_refs=True,
+    response_json_compact=True,
+    enable_debug=False,
+    query_default_limit=50,
+    query_max_results=200,
+    project_name="БУХ_ПРОД",
+)
+ensure_neo4j_stubs(loader=True)
 
 from mcpsrv.typed_tools import (  # noqa: E402
     _fmt_dict,

@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import sys
-import types
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,26 +10,10 @@ APP = ROOT / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    fake_config = types.ModuleType("config")
-    fake_config.settings = SimpleNamespace()
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub, ensure_neo4j_stubs  # noqa: E402
 
-if "neo4j" not in sys.modules:
-    fake_neo4j = types.ModuleType("neo4j")
-    fake_exc = types.ModuleType("neo4j.exceptions")
-
-    class Neo4jError(Exception):
-        pass
-
-    fake_exc.Neo4jError = Neo4jError
-    fake_neo4j.exceptions = fake_exc
-    sys.modules["neo4j"] = fake_neo4j
-    sys.modules["neo4j.exceptions"] = fake_exc
+ensure_config_stub()
+ensure_neo4j_stubs()
 
 from graphdb.indexes import (  # noqa: E402
     _ROUTINE_NORM_BACKFILL_BATCH,

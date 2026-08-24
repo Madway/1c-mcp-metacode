@@ -15,11 +15,19 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from config import settings
-from graphdb.category_canon import canon_categories
+from graphdb.category_canon import canon_categories, canon_category
+from graphdb.movements import REGISTER_CATEGORIES, register_seek_categories
 from graphdb.routine_substring_queries import SubstringTarget
 from graphdb.types import normalize_type_for_display
 from .neo4j_init import initialize_neo4j, get_loader, get_search_ready_loader
-from .queries import _run_query, apply_match, apply_match_norm, clamp_limit, clamp_offset
+from .queries import (
+    _run_query,
+    apply_indexed_exact,
+    apply_match,
+    apply_match_norm,
+    clamp_limit,
+    clamp_offset,
+)
 from .resolvers import (
     ConfigScope,
     _canon_category_or_raw,
@@ -27,6 +35,7 @@ from .resolvers import (
     _resolve_config_name,
     _resolve_object_strictly,
     default_base_config,
+    _seek_metadata_object,
     normalize_qn_ref,
     parse_category_and_name,
     resolve_config,
@@ -1580,42 +1589,281 @@ def _shape_get_metadata_result(
     return shaped
 
 
+def _paths_result_categories(result_category: Optional[str]) -> Optional[List[str]]:
+    """Canonical consumer categories for paths, or None when the filter is absent.
+
+    Raises ValueError when a non-empty value cannot be canonicalized, so an
+    unknown result_category never silently disables the filter.
+    """
+    if result_category is None or not str(result_category).strip():
+        return None
+    in_cats = canon_categories([result_category])
+    if not in_cats:
+        raise ValueError(f"unknown result_category='{result_category}'.")
+    return in_cats
+
+
+def _compose_usages_ref(target_ref: str, target_category: Optional[str]) -> str:
+    ref = (target_ref or "").strip()
+    if not ref:
+        raise ValueError("target_ref is empty")
+    if target_category and "." not in ref and "/" not in ref:
+        return f"{target_category.strip()}.{ref}"
+    return ref
+
+
+def _plain_usage_path(
+    category: str,
+    object_name: str,
+    element_name: str,
+    *,
+    kind: str,
+    tabular_name: Optional[str] = None,
+    form_name: Optional[str] = None,
+) -> str:
+    """Graph-style path without .Реквизиты. / .ТабличныеЧасти. section markers."""
+    if kind == "tabular_attribute" and tabular_name:
+        return f"{category}.{object_name}.{tabular_name}.{element_name}"
+    if kind == "form_attribute" and form_name:
+        return f"{category}.{object_name}.{form_name}.{element_name}"
+    return f"{category}.{object_name}.{element_name}"
+
+
+def _resolve_register_targets(
+    loader,
+    target_ref: str,
+    project_name: str,
+    config_name: Optional[str],
+    target_category: Optional[str],
+    *,
+    include_extensions: bool = False,
+) -> List[Dict[str, str]]:
+    """Resolve one logical register with a single category-set lookup.
+
+    With include_extensions=true, rows for the same logical register in the base
+    configuration and extensions are returned together. Multiple *categories* are
+    still ambiguous; multiple configurations of the same category are not.
+    """
+    parsed_cat, name = parse_category_and_name((target_ref or "").strip())
+    if not name:
+        raise ValueError("target_ref is empty")
+    raw_cat = (target_category or parsed_cat or "").strip() or None
+    expanded = canon_category(raw_cat) if raw_cat else []
+    cats = register_seek_categories(raw_cat, expanded)
+    params: Dict[str, Any] = {
+        "project": project_name,
+        "name": name,
+        "categories": cats,
+    }
+    config_filter = bool(config_name and not include_extensions)
+    if config_filter:
+        params["config_name"] = config_name
+
+    def _query(*, case_insensitive: bool) -> List[Dict[str, Any]]:
+        if case_insensitive:
+            name_predicate = "toLower(m.name) = toLower($name)"
+            match = "MATCH (m:MetadataObject {project_name: $project})"
+        else:
+            name_predicate = "m.name = $name"
+            match = "MATCH (m:MetadataObject {project_name: $project, name: $name})"
+        where = [name_predicate, "m.category_name IN $categories"]
+        if config_filter:
+            where.append("m.config_name = $config_name")
+        cypher = (
+            f"{match}\nWHERE " + " AND ".join(where) + "\n"
+            "RETURN m.category_name AS category_name, m.name AS name, "
+            "m.qualified_name AS qualified_name, m.config_name AS config_name\n"
+            "ORDER BY m.category_name, m.config_name\nLIMIT 100"
+        )
+        return loader.execute_query_readonly(cypher, params) or []
+
+    found = _query(case_insensitive=False)
+    if not found:
+        found = _query(case_insensitive=True)
+    found = [r for r in found if r.get("qualified_name")]
+    if not found:
+        raise ValueError(
+            f"Register '{name}' not found in project '{project_name}'"
+            + (f", config '{config_name}'" if config_name else "")
+            + "."
+        )
+    found_categories = {r.get("category_name") for r in found}
+    if len(found_categories) == 1:
+        return [
+            {
+                "category_name": str(r["category_name"]),
+                "name": str(r["name"]),
+                "qualified_name": str(r["qualified_name"]),
+                "config_name": str(r.get("config_name") or ""),
+            }
+            for r in found
+        ]
+    candidates = "\n".join(
+        f"  - {r['category_name']}.{r['name']}  ({r['qualified_name']})"
+        for r in found
+    )
+    raise ValueError(f"Ambiguous register name '{name}':\n{candidates}")
+
+
+def _resolve_usages_target_qns(
+    loader,
+    target_ref: str,
+    target_category: Optional[str],
+    project_name: str,
+    config_name: Optional[str],
+    *,
+    include_extensions: bool,
+) -> List[str]:
+    """Resolve the base target and, on opt-in, its same-name extension nodes."""
+    resolved = resolve_object_ref(
+        loader, _compose_usages_ref(target_ref, target_category), project_name, config_name,
+    )
+    if not include_extensions:
+        return [resolved["qualified_name"]]
+    rows = _seek_metadata_object(
+        loader,
+        project_name=project_name,
+        name=resolved["name"],
+        category_name=resolved["category_name"],
+        config_name=None,
+        limit=100,
+    )
+    qns = list(dict.fromkeys(
+        str(r["qualified_name"])
+        for r in rows
+        if r.get("qualified_name")
+    ))
+    return qns or [resolved["qualified_name"]]
+
+
+_USAGE_TYPE_RAW = (
+    "coalesce(rel.type_literal, elem.`Тип`, elem.type, elem.ValueType, elem.`ТипЗначения`)"
+)
+
+
+def _usages_paths_union_cypher(
+    *,
+    target_exact_qns: bool,
+    include_tabular: bool,
+    consumer_filter: str,
+    target_where: str = "",
+) -> str:
+    if target_exact_qns:
+        target_match = (
+            "MATCH (target:MetadataObject {project_name: $project_name})\n"
+            "WHERE target.qualified_name IN $target_qns"
+        )
+    else:
+        target_match = (
+            "MATCH (target:MetadataObject {project_name: $project_name})\n"
+            f"WHERE {target_where}"
+        )
+
+    def _part(pattern: str, kind: str, path_expr: str) -> str:
+        return (
+            f"{target_match}\n"
+            f"MATCH (target)-[rel:USED_IN]->{pattern}\n"
+            f"WHERE true{consumer_filter}\n"
+            f"RETURN DISTINCT m.config_name AS config_name,\n"
+            f"       {path_expr} AS path,\n"
+            f"       '{kind}' AS kind,\n"
+            f"       {_USAGE_TYPE_RAW} AS type_raw,\n"
+            f"       elem.qualified_name AS qualified_name"
+        )
+
+    parts = [
+        _part(
+            "(elem:Attribute)<-[:HAS_ATTRIBUTE]-(m:MetadataObject)",
+            "attribute",
+            "m.category_name + '.' + m.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:Resource)<-[:HAS_RESOURCE]-(m:MetadataObject)",
+            "resource",
+            "m.category_name + '.' + m.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:Dimension)<-[:HAS_DIMENSION]-(m:MetadataObject)",
+            "dimension",
+            "m.category_name + '.' + m.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:AccountingFlag)<-[:HAS_ACCOUNTING_FLAG]-(m:MetadataObject)",
+            "accounting_flag",
+            "m.category_name + '.' + m.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:DimensionAccountingFlag)<-[:HAS_DIMENSION_ACCOUNTING_FLAG]-(m:MetadataObject)",
+            "dimension_accounting_flag",
+            "m.category_name + '.' + m.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:FormAttribute)<-[:HAS_FORM_ATTRIBUTE]-(f:Form)<-[:HAS_FORM]-(m:MetadataObject)",
+            "form_attribute",
+            "m.category_name + '.' + m.name + '.' + f.name + '.' + elem.name",
+        ),
+        _part(
+            "(elem:FormAttribute)<-[:HAS_FORM_ATTRIBUTE]-(m:MetadataObject {category_name:'ОбщиеФормы'})",
+            "form_attribute",
+            "'ОбщиеФормы.' + m.name + '.' + elem.name",
+        ),
+    ]
+    if include_tabular:
+        parts.insert(1, _part(
+            "(elem:Attribute)<-[:HAS_ATTRIBUTE]-(tp:TabularPart)<-[:HAS_TABULAR_PART]-(m:MetadataObject)",
+            "tabular_attribute",
+            "m.category_name + '.' + m.name + '.' + tp.name + '.' + elem.name",
+        ))
+    return "\nUNION\n".join(parts)
+
+
 def _shape_find_metadata_usages_result(
     mode: str,
     rows: list,
     *,
     lim: int,
     off: int,
+    total: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Normalize find_metadata_usages output into a compact grouped shape.
 
     objects / register_movements reuse the get_metadata "objects" grouping
     ({page, configurations, object_groups}); rows must carry config_name,
     category, name, qualified_name, config_qn, is_extension and optional adoption.
-    paths returns {page, paths} preserving target_config_name/target_qn/config_name/path.
+    paths returns {page, paths} with Graph-style path/kind/type and page.count.
     Caller is expected to have fetched lim + 1 rows; helper trims to lim and sets has_more.
     """
     if mode in ("objects", "register_movements"):
-        return _shape_get_metadata_result("objects", rows, lim=lim, off=off, pageable=True)
+        shaped = _shape_get_metadata_result("objects", rows, lim=lim, off=off, pageable=True)
+        if total is not None and isinstance(shaped.get("page"), dict):
+            shaped["page"]["count"] = int(total)
+        return shaped
 
-    # mode == "paths"
     has_more_local = len(rows) > lim
     if has_more_local:
         rows = rows[:lim]
     paths: List[Dict[str, Any]] = []
     for row in rows:
-        paths.append({
-            "target_config_name": row.get("target_config_name"),
-            "target_qn": row.get("target_qn"),
+        path = row.get("path")
+        item: Dict[str, Any] = {
+            "path": path,
+            "kind": row.get("kind"),
+            "type": normalize_type_for_display(row.get("type_raw") or row.get("type")),
             "config_name": row.get("config_name"),
-            "path": row.get("path"),
-        })
+        }
+        if path:
+            item["ref"] = path
+        if row.get("qualified_name"):
+            item["qualified_name"] = row.get("qualified_name")
+        paths.append(item)
     page: Dict[str, Any] = {
         "limit": lim,
         "offset": off,
         "returned": len(paths),
         "has_more": has_more_local,
     }
+    if total is not None:
+        page["count"] = int(total)
     if has_more_local:
         page["next_offset"] = off + len(paths)
     return {"page": page, "paths": paths}
@@ -2199,7 +2447,11 @@ SKIP $offset LIMIT $limit
             elif object_name:
                 params["name"] = object_name.strip()
                 match_mode = (object_match or "exact").lower()
-                name_cond = apply_match("m.name", "name", match_mode)
+                name_cond = (
+                    apply_indexed_exact("m.name", "name")
+                    if match_mode == "exact"
+                    else apply_match("m.name", "name", match_mode)
+                )
                 if category:
                     params["category"] = category.strip()
                     base = f"MATCH (:MetadataCategory {{name:$category}})-[:CONTAINS_OBJECT]->(m:MetadataObject {scope.map_for()})"
@@ -2240,6 +2492,16 @@ SKIP $offset LIMIT $limit
 """.strip()
 
             results = _run_query(loader, cypher, params, pn)
+            if object_name and (object_match or "exact").lower() == "exact" and not results:
+                # Preserve the public case-insensitive exact contract without putting
+                # toLower(m.name) on the canonical P0 hot path. This scoped retry runs
+                # only after the indexed equality seek misses.
+                ci_cypher = cypher.replace(
+                    apply_indexed_exact("m.name", "name"),
+                    apply_match("m.name", "name", "exact"),
+                    1,
+                )
+                results = _run_query(loader, ci_cypher, params, pn)
             shaped = _shape_get_metadata_result(mode, results, lim=lim, off=off, pageable=True)
             return _out(shaped)
 
@@ -3360,22 +3622,33 @@ def find_metadata_usages(
     config: Optional[str] = None,
     limit: Optional[int] = None,
     offset: Optional[int] = None,
+    include_extensions: bool = False,
+    format: Optional[Literal["plain", "compact"]] = "plain",
     project_name: Optional[str] = None,
 ) -> str:
     """Find metadata object usages or documents that write movements to registers.
+
+Daily mode is paths: Graph-style field grain (path + kind + type + count).
+objects is a coarse grouping of consumer objects. register_movements lists
+documents that write to a register.
 
 Modes:
 - objects: find objects whose typed fields reference target_ref. target_ref is a short
   object name/pattern, not qualified_name. target_category is optional but recommended:
   it builds the 1C type name, e.g. Справочники + Организации -> СправочникСсылка.Организации.
   include_tabular defaults true; false excludes tabular-part attributes.
-- paths: find 1C-style field paths where target_ref is used. target_category filters
-  the target category; result_category filters the consumer category.
-- register_movements: find documents that write movements to a register. target_ref is
-  a short register name/pattern. target_category filters РегистрыСведений or
-  РегистрыНакопления; omit to search both.
+  Default target_match is contains.
+- paths: find 1C-style field paths where target_ref is used. Default target_match is
+  exact (P0 map seek in the project's base config). result_category filters the
+  consumer category. Path looks like Документы.АктОРасхождениях.Контрагент.
+- register_movements: find documents that write movements to a register. target_ref
+  is a short register name/pattern. Without target_category, search all four register
+  kinds (not ПланыСчетов). With target_category, filter to that category.
 
 target_match controls exact/starts_with/contains.
+include_extensions=false keeps target and consumers in the base configuration.
+include_extensions=true searches the base configuration and extensions. An explicit
+config always wins and scopes the call to that one configuration.
 CommonAttribute usages are currently not indexed.
 """
     loader = _init_loader()
@@ -3383,11 +3656,14 @@ CommonAttribute usages are currently not indexed.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        explicit_config = resolve_config(loader, config, pn)
+        base_config = explicit_config or default_base_config(loader, pn)
+        include_extension_scope = bool(include_extensions and not explicit_config)
+        config_name = None if include_extension_scope else base_config
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
-        has_extensions = bool(_run_query(
+        has_extensions = include_extension_scope and bool(_run_query(
             loader,
             "MATCH (c:Configuration {project_name: $project_name, is_extension: true}) RETURN c LIMIT 1",
             {},
@@ -3398,6 +3674,12 @@ CommonAttribute usages are currently not indexed.
         params: Dict[str, Any] = {"limit": lim + 1, "offset": off, "target": target_ref.strip()}
         if config_name:
             params["config_name"] = config_name
+        total: Optional[int] = None
+
+        def _out(shaped: Dict[str, Any]) -> str:
+            return _fmt_dict(
+                shaped, apply_compact_refs=True, normalize_arrays_for_toon=True, format=format,
+            )
 
         if mode == "objects":
             prefix_map = {
@@ -3485,9 +3767,6 @@ RETURN DISTINCT m.config_name AS config_name, m.category_name AS category, m.nam
                 carry_vars="config_name, category, name, qualified_name",
                 parent_var="_m",
             ) if has_extensions else ""
-            # Enrich with owner Configuration QN / is_extension for grouped shaping.
-            # In this mode the CALL projects (and the adoption block carries) the
-            # column `config_name`, so it is bound here and can drive the MATCH.
             enrich = "MATCH (ucfg:Configuration {project_name: $project_name, name: config_name})"
             cypher = (
                 f"CALL {{\n{union_body}\n}}\n"
@@ -3499,85 +3778,85 @@ RETURN DISTINCT m.config_name AS config_name, m.category_name AS category, m.nam
             ).strip()
 
         elif mode == "paths":
-            in_cat = result_category or None
-            tc = target_category or None
-            params["in_category"] = in_cat
-            params["target_category"] = tc
-            t_cond = apply_match("target.name", "target", mm)
-            cat_filter = f" AND ($in_category IS NULL OR toLower(m.category_name)=toLower($in_category)) AND m.project_name = $project_name{scope.and_alias('m')}"
-            target_cat_filter = f" AND ($target_category IS NULL OR toLower(target.category_name)=toLower($target_category)) AND target.project_name = $project_name{scope.and_alias('target')}"
-            cypher = f"""
-CALL {{
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(a:Attribute)<-[:HAS_ATTRIBUTE]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.Реквизиты.' + a.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(a:Attribute)<-[:HAS_ATTRIBUTE]-(tp:TabularPart)<-[:HAS_TABULAR_PART]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.ТабличныеЧасти.' + tp.name + '.Реквизиты.' + a.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(r:Resource)<-[:HAS_RESOURCE]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.Ресурсы.' + r.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(d:Dimension)<-[:HAS_DIMENSION]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.Измерения.' + d.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(af:AccountingFlag)<-[:HAS_ACCOUNTING_FLAG]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.ПризнакиУчета.' + af.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(sf:DimensionAccountingFlag)<-[:HAS_DIMENSION_ACCOUNTING_FLAG]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.ПризнакиУчетаСубконто.' + sf.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(fa:FormAttribute)<-[:HAS_FORM_ATTRIBUTE]-(f:Form)<-[:HAS_FORM]-(m:MetadataObject)
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, m.category_name + '.' + m.name + '.Формы.' + f.name + '.Реквизиты.' + fa.name AS path
-UNION
-MATCH (target:MetadataObject)
-WHERE {t_cond}{target_cat_filter}
-MATCH (target)-[:USED_IN]->(fa:FormAttribute)<-[:HAS_FORM_ATTRIBUTE]-(m:MetadataObject {{category_name:'ОбщиеФормы'}})
-WHERE true{cat_filter}
-RETURN DISTINCT target.config_name AS target_config_name, target.qualified_name AS target_qn, m.config_name AS config_name, 'ОбщиеФормы.' + m.name + '.Реквизиты.' + fa.name AS path
-}}
-RETURN *
-ORDER BY target_config_name, target_qn, config_name, path
-SKIP $offset LIMIT $limit
-""".strip()
+            inc_tab = include_tabular if include_tabular is not None else True
+            in_cats = _paths_result_categories(result_category)
+            if in_cats:
+                params["in_categories"] = in_cats
+                cat_filter = " AND m.category_name IN $in_categories AND m.project_name = $project_name"
+            else:
+                cat_filter = " AND m.project_name = $project_name"
+            config_filter = " AND m.config_name = $config_name" if config_name else ""
+            consumer_filter = cat_filter + config_filter
+            if mm == "exact":
+                params["target_qns"] = _resolve_usages_target_qns(
+                    loader,
+                    target_ref,
+                    target_category,
+                    pn,
+                    base_config,
+                    include_extensions=include_extension_scope,
+                )
+                union_body = _usages_paths_union_cypher(
+                    target_exact_qns=True,
+                    include_tabular=inc_tab,
+                    consumer_filter=consumer_filter,
+                )
+            else:
+                t_cond = apply_match("target.name", "target", mm)
+                if target_category:
+                    t_cats = canon_categories([target_category]) or [target_category]
+                    params["target_categories"] = t_cats
+                    target_cat_filter = " AND target.category_name IN $target_categories"
+                else:
+                    target_cat_filter = ""
+                target_cfg = " AND target.config_name = $config_name" if config_name else ""
+                union_body = _usages_paths_union_cypher(
+                    target_exact_qns=False,
+                    include_tabular=inc_tab,
+                    consumer_filter=consumer_filter,
+                    target_where=t_cond + target_cat_filter + target_cfg,
+                )
+            count_rows = _run_query(
+                loader, f"CALL {{\n{union_body}\n}}\nRETURN count(*) AS cnt", params, pn,
+            )
+            total = int(count_rows[0]["cnt"]) if count_rows else 0
+            cypher = (
+                f"CALL {{\n{union_body}\n}}\n"
+                "RETURN config_name, path, kind, type_raw, qualified_name\n"
+                "ORDER BY path, kind\nSKIP $offset LIMIT $limit"
+            ).strip()
 
         elif mode == "register_movements":
-            reg_cat = target_category or None
-            params["register_category"] = reg_cat
             name_cond = apply_match("r.name", "target", mm)
             _adp = _owner_adoption_block(parent_var="d") if has_extensions else ""
-            # Enrich with owner Configuration QN / is_extension for grouped shaping.
-            # Here `config_name` is not a bound variable before RETURN, but the
-            # document node `d` is in scope both after the bare MATCH and after the
-            # adoption block (carry_vars=""), so drive the MATCH from d.config_name.
             enrich = "MATCH (ucfg:Configuration {project_name: $project_name, name: d.config_name})"
+            if mm == "exact":
+                resolved_registers = _resolve_register_targets(
+                    loader,
+                    target_ref,
+                    pn,
+                    base_config,
+                    target_category,
+                    include_extensions=include_extension_scope,
+                )
+                params["target_qns"] = [r["qualified_name"] for r in resolved_registers]
+                match_reg = (
+                    "MATCH (r:MetadataObject {project_name: $project_name})\n"
+                    "WHERE r.qualified_name IN $target_qns"
+                )
+            else:
+                if target_category:
+                    params["register_categories"] = (
+                        canon_categories([target_category]) or [target_category]
+                    )
+                else:
+                    params["register_categories"] = list(REGISTER_CATEGORIES)
+                match_reg = (
+                    f"MATCH (r:MetadataObject {scope.map_for()})\n"
+                    f"WHERE ({name_cond}) AND r.category_name IN $register_categories"
+                )
             cypher = f"""
-MATCH (r:MetadataObject {scope.map_for()})
-WHERE ({name_cond})
-  AND (
-        ($register_category IS NULL AND r.category_name IN ['РегистрыСведений','РегистрыНакопления'])
-     OR (toLower(r.category_name) = toLower($register_category))
-  )
+{match_reg}
 MATCH (d:MetadataObject {scope.map_for("category_name:'Документы'")})-[:DO_MOVEMENTS_IN]->(r)
 {_adp}
 {enrich}
@@ -3585,13 +3864,22 @@ RETURN DISTINCT d.config_name AS config_name, d.category_name AS category, d.nam
 ORDER BY config_name, name
 SKIP $offset LIMIT $limit
 """.strip()
+            count_cypher = f"""
+{match_reg}
+MATCH (d:MetadataObject {scope.map_for("category_name:'Документы'")})-[:DO_MOVEMENTS_IN]->(r)
+RETURN count(DISTINCT d) AS cnt
+""".strip()
+            count_rows = _run_query(loader, count_cypher, params, pn)
+            total = int(count_rows[0]["cnt"]) if count_rows else 0
 
         else:
             return f"Error: unknown mode='{mode}'."
 
         results = _run_query(loader, cypher, params, pn)
-        shaped = _shape_find_metadata_usages_result(mode, results, lim=lim, off=off)
-        return _fmt_dict(shaped, apply_compact_refs=True, normalize_arrays_for_toon=True)
+        shaped = _shape_find_metadata_usages_result(
+            mode, results, lim=lim, off=off, total=total,
+        )
+        return _out(shaped)
 
     except ValueError as e:
         return f"Error: {e}"
@@ -6120,6 +6408,7 @@ RETURN rid AS id,
             _return_fields = f"{routine_fields}{interception_col}{module_type_col}"
             substring_src = substring_scan_src = None
             page_policy = PageSourcePolicy.DEFAULT
+            name_exact_retry = False
 
             if mode in ("name", "signature"):
                 if not search_text or not search_text.strip():
@@ -6144,6 +6433,7 @@ RETURN rid AS id,
                 elif mode == "name" and sm == "exact":
                     # idx_routine_proj_name / idx_routine_name. name_norm is sparse
                     # on the current calculated graph, so exact uses the raw name.
+                    name_exact_retry = True
                     source_cypher = (
                         "MATCH (r:Routine {project_name: $project_name, name: $text})\n"
                         "WHERE true"
@@ -6186,6 +6476,21 @@ RETURN rid AS id,
                 )
             else:
                 results = _run_query(loader, _build(source_cypher), params, pn)
+                if name_exact_retry and not results:
+                    # The canonical raw-name seek is the P0 hot path. A miss retries
+                    # the indexed normalized field, then the legacy scoped CI predicate
+                    # for graphs whose name_norm backfill has not completed yet.
+                    norm_source = (
+                        "MATCH (r:Routine {project_name: $project_name})\n"
+                        "WHERE r.name_norm = toLower($text)"
+                    )
+                    results = _run_query(loader, _build(norm_source), params, pn)
+                    if not results:
+                        ci_source = (
+                            "MATCH (r:Routine {project_name: $project_name})\n"
+                            f"WHERE {apply_match('r.name', 'text', 'exact')}"
+                        )
+                        results = _run_query(loader, _build(ci_source), params, pn)
             if has_extensions:
                 results = _strip_null_interception(results)
             results = _enrich_call_context(results, call_context_mode, call_context_limit, loader, pn, config_name)
