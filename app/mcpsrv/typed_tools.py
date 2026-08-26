@@ -36,6 +36,7 @@ from .resolvers import (
     _resolve_object_strictly,
     default_base_config,
     _seek_metadata_object,
+    normalize_optional_reference,
     normalize_qn_ref,
     parse_category_and_name,
     resolve_config,
@@ -179,9 +180,15 @@ def _fmt_dict(
     return results_to_json(data, compact=True)
 
 
-def _lookup_config(loader, config: Optional[str], project_name: str) -> Optional[str]:
+def _lookup_config(
+    loader,
+    config: Optional[str],
+    project_name: str,
+    *,
+    tool_name: str = "",
+) -> Optional[str]:
     """Explicit config, otherwise the project's base configuration."""
-    resolved = resolve_config(loader, config, project_name)
+    resolved = resolve_config(loader, config, project_name, tool_name=tool_name)
     if resolved:
         return resolved
     return default_base_config(loader, project_name)
@@ -2349,7 +2356,7 @@ Summary is not paged; page.truncated=true means the overview was capped.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="get_metadata")
         if mode == "objects" and object_name and object_name.strip() and not config_name:
             config_name = default_base_config(loader, pn)
         scope = _scope(config_name)
@@ -2571,7 +2578,7 @@ For description search, include_help_text=true adds full help text; default fals
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="find_metadata_objects")
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -3069,7 +3076,9 @@ Use element_name with element_match to filter elements by name.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = _lookup_config(loader, config, pn)
+        config_name = _lookup_config(
+            loader, config, pn, tool_name="get_metadata_object_structure",
+        )
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -3424,7 +3433,7 @@ Use get_metadata_element_type when you need attribute/resource/dimension type va
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="find_metadata_elements")
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -3656,7 +3665,7 @@ CommonAttribute usages are currently not indexed.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        explicit_config = resolve_config(loader, config, pn)
+        explicit_config = resolve_config(loader, config, pn, tool_name="find_metadata_usages")
         base_config = explicit_config or default_base_config(loader, pn)
         include_extension_scope = bool(include_extensions and not explicit_config)
         config_name = None if include_extension_scope else base_config
@@ -3966,7 +3975,7 @@ limit / offset: best-effort сокращение объёма выдачи. Не
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="get_metadata_element_type")
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -4322,7 +4331,7 @@ config scopes to one configuration or extension.
         return "Error: Neo4j database connection not available."
     try:
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="find_predefined_values")
         scope = _scope(config_name)
         lim = clamp_limit(limit)
         off = clamp_offset(offset)
@@ -4339,7 +4348,12 @@ config scopes to one configuration or extension.
             params["config_name"] = config_name
         # Unified owner scoping across all modes: resolve owner_object once and filter
         # every branch by m.qualified_name, so behavior matches other metadata tools.
-        if owner_object and owner_object.strip():
+        owner_object = normalize_optional_reference(
+            owner_object,
+            field_name="owner_object",
+            tool_name="find_predefined_values",
+        )
+        if owner_object is not None:
             resolved = resolve_object_ref(loader, owner_object, pn, config_name)
             params["owner_qn"] = resolved["qualified_name"]
         else:
@@ -4477,7 +4491,7 @@ Use config to scope to one configuration or extension.
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="get_access_rights")
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -4676,7 +4690,9 @@ include_help=true affects mode="properties" only.
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = _lookup_config(loader, config, pn)
+            config_name = _lookup_config(
+                loader, config, pn, tool_name="get_metadata_details",
+            )
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -5248,7 +5264,7 @@ config scopes to one configuration or extension.
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="get_form_structure")
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -5888,7 +5904,7 @@ Use config to scope to one configuration or extension.
                     "not available yet.")
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="find_form_links")
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -5942,8 +5958,13 @@ SKIP $offset LIMIT $limit
                 else:
                     params["routine_name"] = rref
                     routine_filter = "r.name_norm = toLower($routine_name)"
-                    if routine_owner_ref and routine_owner_ref.strip():
-                        owner_qn = normalize_qn_ref(loader, routine_owner_ref.strip(), pn, config_name)
+                    routine_owner_ref = normalize_optional_reference(
+                        routine_owner_ref,
+                        field_name="routine_owner_ref",
+                        tool_name="find_form_links",
+                    )
+                    if routine_owner_ref is not None:
+                        owner_qn = normalize_qn_ref(loader, routine_owner_ref, pn, config_name)
                         params["owner_qn"] = owner_qn
                         routine_filter += " AND r.owner_qn = $owner_qn"
 
@@ -6023,7 +6044,7 @@ Use config to scope to one configuration or extension.
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="get_event_subscriptions")
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -6211,7 +6232,7 @@ call_context_mode: "none" (default) | "callees" | "callers" | "both".
             )
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="search_bsl_routines")
             if name_exact and not config_name:
                 config_name = default_base_config(loader, pn)
             scope = _scope(config_name)
@@ -6547,7 +6568,9 @@ config scopes to one configuration or extension.
             )
         try:
             pn = _resolve_project(project_name)
-            config_name = _lookup_config(loader, config, pn)
+            config_name = _lookup_config(
+                loader, config, pn, tool_name="get_bsl_routine_body",
+            )
             scope = _scope(config_name)
             rref = (routine_ref or "").strip()
             if not rref:
@@ -6557,10 +6580,6 @@ config scopes to one configuration or extension.
             off = clamp_offset(offset)
             max_body = int(body_limit) if body_limit and int(body_limit) > 0 else 10000
             body_off = clamp_offset(body_offset)
-
-            owner_qn: Optional[str] = None
-            if routine_owner_ref and routine_owner_ref.strip():
-                owner_qn = normalize_qn_ref(loader, routine_owner_ref.strip(), pn, config_name)
 
             owner_short = (
                 "CASE WHEN size(p)>=4 AND (p[size(p)-2]='Form' OR p[size(p)-2]='Command') "
@@ -6619,6 +6638,14 @@ LIMIT 1
 """.strip()
             elif routine_ref_type == "name":
                 params["rname"] = rref
+                owner_qn: Optional[str] = None
+                routine_owner_ref = normalize_optional_reference(
+                    routine_owner_ref,
+                    field_name="routine_owner_ref",
+                    tool_name="get_bsl_routine_body",
+                )
+                if routine_owner_ref is not None:
+                    owner_qn = normalize_qn_ref(loader, routine_owner_ref, pn, config_name)
                 if owner_qn:
                     params["owner_qn"] = owner_qn
                     cypher = f"""
@@ -7187,10 +7214,9 @@ owner_ref accepts: full qualified_name, "Category.Object" /
 
 Use routine_name/routine_name_match to filter routines.
 """
-        need_search = (
-            mode in ("module_routines", "common_module_routines")
-            or bool(routine_name and str(routine_name).strip())
-        )
+        # Only routine-returning modes need the search-ready loader. Optional
+        # fields from another mode must not change the active execution branch.
+        need_search = mode in ("module_routines", "common_module_routines")
         loader = _init_search_ready_loader() if need_search else _init_loader()
         if loader is None:
             return (
@@ -7201,7 +7227,9 @@ Use routine_name/routine_name_match to filter routines.
             )
         try:
             pn = _resolve_project(project_name)
-            config_name = _lookup_config(loader, config, pn)
+            config_name = _lookup_config(
+                loader, config, pn, tool_name="get_bsl_modules",
+            )
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -7493,7 +7521,7 @@ Modes:
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="get_bsl_call_graph")
             scope = _scope(config_name)
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
@@ -7728,7 +7756,7 @@ def _register_find_dependency_paths(mcp) -> None:
             return "Error: Neo4j database connection not available."
         try:
             pn = _resolve_project(project_name)
-            config_name = resolve_config(loader, config, pn)
+            config_name = resolve_config(loader, config, pn, tool_name="find_dependency_paths")
             lim = clamp_limit(limit)
             off = clamp_offset(offset)
             d = max(1, min(10, int(depth or 3)))
@@ -7864,7 +7892,9 @@ and will not appear in usages/dependencies of any tool — known schema-loader l
             except (TypeError, ValueError):
                 return f"Error: invalid limit_per_section='{limit_per_section}'. Expected integer."
 
-            config_name = _lookup_config(loader, config, pn)
+            config_name = _lookup_config(
+                loader, config, pn, tool_name="inspect_metadata_object",
+            )
             scope = _scope(config_name)
             load_bsl = bool(getattr(settings, "load_bsl_signatures", False))
             resolved = resolve_object_ref(loader, object_ref, pn, config_name)
@@ -9424,7 +9454,9 @@ limit_per_section: max items per element type per change direction.
 
             # Resolve extension list
             if extension_ref is not None:
-                cn = resolve_config(loader, extension_ref, pn)
+                cn = resolve_config(
+                    loader, extension_ref, pn, tool_name="get_extension_object_diff",
+                )
                 is_ext_rows = _run_query(loader,
                     "MATCH (c:Configuration {name:$cn, project_name:$pn})"
                     " RETURN coalesce(c.is_extension, false) AS is_ext",
@@ -9801,7 +9833,7 @@ def _register_find_objects_by_summary(mcp) -> None:
             raise RuntimeError("Neo4j loader is not available")
 
         pn = _resolve_project(project_name)
-        config_name = resolve_config(loader, config, pn)
+        config_name = resolve_config(loader, config, pn, tool_name="find_objects_by_summary")
 
         active_categories = filter_supported_categories(list(settings.object_summary_categories or []))
         if not active_categories:

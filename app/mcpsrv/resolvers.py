@@ -18,12 +18,51 @@ from .queries import _run_query
 
 logger = logging.getLogger(__name__)
 
+_NULLISH_OPTIONAL_REFERENCES = frozenset({"null", "none", "undefined"})
+
 # process-local cache: project_name -> base Configuration.name (is_extension=false)
 _BASE_CONFIG_CACHE: Dict[str, Optional[str]] = {}
 _FORM_MARKERS = frozenset({"формы", "форма", "forms", "form"})
 
 if TYPE_CHECKING:
     from .neo4j_init import GraphDatabaseLoader
+
+
+def normalize_optional_reference(
+    value: Any,
+    *,
+    field_name: str = "reference",
+    tool_name: str = "",
+) -> Optional[str]:
+    """Normalize an optional reference-like MCP argument.
+
+    Tool-calling models sometimes serialize an absent nullable string as the
+    literal string ``"null"`` (or a close equivalent). Only callers handling
+    optional reference/config fields should use this helper; search text and
+    other user-authored string values must retain their literal meaning.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{field_name} must be a string or null, got {type(value).__name__}."
+        )
+    normalized = value.strip()
+    if not normalized:
+        return None
+    if normalized.casefold() in _NULLISH_OPTIONAL_REFERENCES:
+        logger.warning(
+            "mcp_optional_nullish_argument_normalized tool=%s field=%s",
+            tool_name or "unknown",
+            field_name,
+            extra={
+                "event": "mcp_optional_nullish_argument_normalized",
+                "mcp_tool": tool_name or "unknown",
+                "mcp_field": field_name,
+            },
+        )
+        return None
+    return normalized
 
 
 # Labels carrying a UNIQUE constraint on `qualified_name` (see IndexManagementMixin.create_indexes).
@@ -528,11 +567,18 @@ def resolve_config(
     loader: "GraphDatabaseLoader",
     config: Optional[str],
     project_name: str,
+    *,
+    tool_name: str = "",
 ) -> Optional[str]:
     """Resolve config ref to stored config_name. Returns None if config is falsy."""
-    if not config or not config.strip():
+    config = normalize_optional_reference(
+        config,
+        field_name="config",
+        tool_name=tool_name,
+    )
+    if config is None:
         return None
-    return _resolve_config_name(loader, config.strip(), project_name)
+    return _resolve_config_name(loader, config, project_name)
 
 
 def resolve_object_ref(
@@ -734,9 +780,10 @@ def resolve_owner_ref(
     to full qualified_name. Returns None if ref is falsy.
     Uses normalize_qn_ref — NOT _resolve_object_strictly (which is MetadataObject-only).
     """
-    if not ref or not ref.strip():
+    ref = normalize_optional_reference(ref, field_name="owner_ref")
+    if ref is None:
         return None
-    return normalize_qn_ref(loader, ref.strip(), project_name, config_name=config_name)
+    return normalize_qn_ref(loader, ref, project_name, config_name=config_name)
 
 
 # ---------------------------------------------------------------------------
