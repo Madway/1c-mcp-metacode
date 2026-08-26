@@ -379,10 +379,41 @@ def finish(
         return True
 
 
+def _attach_object_counts(payload: Dict[str, Any]) -> None:
+    """Copy cached inventory onto each pipeline. Never queries Neo4j."""
+    tasks = payload.get("background_tasks")
+    if not isinstance(tasks, dict):
+        return
+    counts: Dict[str, Any] = {}
+    try:
+        from console.cache import get_stats_cache
+
+        cache = get_stats_cache()
+        raw = cache.get("index_object_counts") if isinstance(cache, dict) else None
+        if isinstance(raw, dict):
+            counts = raw
+    except Exception:
+        counts = {}
+    for pipeline in PIPELINES:
+        task = tasks.get(pipeline)
+        if not isinstance(task, dict):
+            continue
+        value = counts.get(pipeline)
+        if isinstance(value, bool) or value is None:
+            task["object_count"] = None
+            continue
+        try:
+            task["object_count"] = max(0, int(value))
+        except (TypeError, ValueError):
+            task["object_count"] = None
+
+
 def build_status_payload() -> Dict[str, Any]:
     """Return an isolated O(1) snapshot; no database or filesystem reads."""
     with _lock:
-        return copy.deepcopy(_public_snapshot)
+        payload = copy.deepcopy(_public_snapshot)
+    _attach_object_counts(payload)
+    return payload
 
 
 # Give direct imports a useful snapshot; run_server calls this again before it

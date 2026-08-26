@@ -17,22 +17,16 @@ if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
 
-_HAS_RUNTIME_DEPS = True
-try:
-    __import__("config")
-except ModuleNotFoundError as exc:
-    if exc.name not in {"pydantic", "pydantic_settings", "dotenv"}:
-        raise
-    _HAS_RUNTIME_DEPS = False
-    fake_config = types.ModuleType("config")
-    fake_config.settings = _settings_for_import = SimpleNamespace(
-        incremental_loading_enabled=True,
-        enable_routine_description_embedding=True,
-        enable_metadata_description_embedding=False,
-        enable_bsl_code_search=True,
-        object_summary_enabled=True,
-    )
-    sys.modules["config"] = fake_config
+from _dependency_stubs import ensure_config_stub  # noqa: E402
+
+_, _USING_CONFIG_STUB = ensure_config_stub(
+    incremental_loading_enabled=True,
+    enable_routine_description_embedding=True,
+    enable_metadata_description_embedding=False,
+    enable_bsl_code_search=True,
+    object_summary_enabled=True,
+)
+_HAS_RUNTIME_DEPS = not _USING_CONFIG_STUB
 
 
 from mcpsrv import index_status  # noqa: E402
@@ -194,6 +188,33 @@ class IndexStatusRegistryTests(unittest.TestCase):
         index_status.set_next_incremental_at("2026-08-22T10:00:00Z")
         index_status.init_from_settings(_settings())
         self.assertNotIn("next_incremental_at", index_status.build_status_payload())
+
+    def test_object_count_is_null_without_cache(self) -> None:
+        with mock.patch("console.cache.get_stats_cache", return_value=None):
+            payload = index_status.build_status_payload()
+        for name in index_status.PIPELINES:
+            self.assertIsNone(payload["background_tasks"][name]["object_count"])
+
+    def test_object_count_is_attached_from_stats_cache(self) -> None:
+        cache = {
+            "index_object_counts": {
+                "INCREMENTAL": 17971,
+                "EMBEDDING": 12,
+                "BSL": 720993,
+                "OBJECT_SUMMARY": 4500,
+            }
+        }
+        with mock.patch("console.cache.get_stats_cache", return_value=cache):
+            payload = index_status.build_status_payload()
+        tasks = payload["background_tasks"]
+        self.assertEqual(17971, tasks["INCREMENTAL"]["object_count"])
+        self.assertEqual(12, tasks["EMBEDDING"]["object_count"])
+        self.assertEqual(720993, tasks["BSL"]["object_count"])
+        self.assertEqual(4500, tasks["OBJECT_SUMMARY"]["object_count"])
+        payload["background_tasks"]["BSL"]["object_count"] = 1
+        with mock.patch("console.cache.get_stats_cache", return_value=cache):
+            isolated = index_status.build_status_payload()
+        self.assertEqual(720993, isolated["background_tasks"]["BSL"]["object_count"])
 
 
 class IndexStatusSurfaceTests(unittest.TestCase):
