@@ -189,6 +189,33 @@ class IndexStatusRegistryTests(unittest.TestCase):
         index_status.init_from_settings(_settings())
         self.assertNotIn("next_incremental_at", index_status.build_status_payload())
 
+    def test_object_count_is_null_without_cache(self) -> None:
+        with mock.patch("console.cache.get_stats_cache", return_value=None):
+            payload = index_status.build_status_payload()
+        for name in index_status.PIPELINES:
+            self.assertIsNone(payload["background_tasks"][name]["object_count"])
+
+    def test_object_count_is_attached_from_stats_cache(self) -> None:
+        cache = {
+            "index_object_counts": {
+                "INCREMENTAL": 17971,
+                "EMBEDDING": 12,
+                "BSL": 720993,
+                "OBJECT_SUMMARY": 4500,
+            }
+        }
+        with mock.patch("console.cache.get_stats_cache", return_value=cache):
+            payload = index_status.build_status_payload()
+        tasks = payload["background_tasks"]
+        self.assertEqual(17971, tasks["INCREMENTAL"]["object_count"])
+        self.assertEqual(12, tasks["EMBEDDING"]["object_count"])
+        self.assertEqual(720993, tasks["BSL"]["object_count"])
+        self.assertEqual(4500, tasks["OBJECT_SUMMARY"]["object_count"])
+        payload["background_tasks"]["BSL"]["object_count"] = 1
+        with mock.patch("console.cache.get_stats_cache", return_value=cache):
+            isolated = index_status.build_status_payload()
+        self.assertEqual(720993, isolated["background_tasks"]["BSL"]["object_count"])
+
 
 class IndexStatusSurfaceTests(unittest.TestCase):
     @classmethod

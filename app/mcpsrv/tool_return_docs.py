@@ -1833,6 +1833,7 @@ TOOL_RETURN_DOCS: Dict[str, Dict[str, Any]] = {
                     field("background_tasks.<pipeline>.total", "integer|null", "Точный denominator или null, пока он неизвестен."),
                     field("background_tasks.<pipeline>.total_known", "boolean", "Признак точного denominator."),
                     field("background_tasks.<pipeline>.progress", "string", "Централизованная строка вида S1 500/3000 или SCAN 500/?."),
+                    field("background_tasks.<pipeline>.object_count", "integer|null", "Инвентарь пайплайна (вселенная индекса), не размер текущей фазы. null, пока console stats cache не посчитан."),
                     field("background_tasks.<pipeline>.note", "string", "Allowlisted пояснение без путей, QN и provider details."),
                     field("background_tasks.<pipeline>.failed", "integer", "Количество неуспешных terminal items."),
                     field("background_tasks.<pipeline>.deferred", "integer", "Количество отложенных items; для неизвестного backlog может быть нижней границей."),
@@ -1866,6 +1867,7 @@ TOOL_RETURN_DOCS: Dict[str, Dict[str, Any]] = {
         ],
         "notes": [
             "Payload логически совпадает с неаутентифицированным GET /status.",
+            "object_count берётся из in-memory console stats cache и не вызывает Neo4j на чтении.",
             "RERANK намеренно отсутствует.",
         ],
     },

@@ -83,6 +83,29 @@ def count_generation_candidates(
         return int(rec["n"]) if rec else 0
 
 
+def count_summary_universe(
+    driver, *, project_name: str, categories: List[str],
+) -> int:
+    """All base-configuration objects in `categories`, including those with summaries.
+
+    Same scope as `count_generation_candidates` without the empty-path filter.
+    """
+    if not categories:
+        return 0
+    with driver.session(database=settings.neo4j_database) as session:
+        rec = session.run(
+            """
+            MATCH (m:MetadataObject)
+            WHERE m.project_name = $project_name
+              AND m.category_name IN $categories
+              AND NOT m.config_name CONTAINS '$ext$'
+            RETURN count(m) AS n
+            """,
+            project_name=project_name, categories=list(categories),
+        ).single()
+        return int(rec["n"]) if rec else 0
+
+
 def get_generation_objects_by_qns(
     driver, *, project_name: str, qualified_names: Iterable[str],
 ) -> List[Dict[str, Any]]:
@@ -988,6 +1011,42 @@ def count_extension_objects(
           {cats_clause}
           {own_clause}
           AND (m.object_summary_path IS NULL OR m.object_summary_path = '')
+        RETURN count(m) AS n
+    """
+    params: Dict[str, Any] = {"project_name": project_name}
+    if use_names_filter:
+        params["ext_names"] = list(extension_names)
+    if categories:
+        params["categories"] = list(categories)
+    with driver.session(database=settings.neo4j_database) as session:
+        rec = session.run(cypher, **params).single()
+        return int(rec["n"]) if rec else 0
+
+
+def count_extension_universe(
+    driver, *, project_name: str, extension_names: Optional[List[str]] = None,
+    only_own: bool = True, categories: Optional[List[str]] = None,
+) -> int:
+    """All extension objects in scope, including those that already have summaries.
+
+    Same scope as `count_extension_objects` without the empty-path filter.
+    """
+    use_names_filter = bool(extension_names) and extension_names != ["*"]
+    own_clause = (
+        "AND (m.`ПринадлежностьОбъекта` = 'Собственный' "
+        "     OR NOT EXISTS { MATCH (m)-[:ADOPTED_FROM]->(:MetadataObject) })"
+        if only_own
+        else ""
+    )
+    names_clause = "AND m.config_name IN $ext_names" if use_names_filter else ""
+    cats_clause = "AND m.category_name IN $categories" if categories else ""
+    cypher = f"""
+        MATCH (m:MetadataObject)
+        WHERE m.project_name = $project_name
+          AND m.config_name CONTAINS '$ext$'
+          {names_clause}
+          {cats_clause}
+          {own_clause}
         RETURN count(m) AS n
     """
     params: Dict[str, Any] = {"project_name": project_name}
