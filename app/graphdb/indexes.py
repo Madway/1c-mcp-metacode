@@ -226,13 +226,19 @@ ROUTINE_SEARCH_SCHEMA_VERSION: int = 1
 ROUTINE_SEARCH_SCHEMA_KEY: str = "routine_search_fields"
 IDX_ROUTINE_NAME_NORM: str = "idx_routine_name_norm"
 
-_ROUTINE_NORM_BACKFILL = """
-CALL {
-  MATCH (r:Routine) WHERE r.name_norm IS NULL
-  SET r.name_norm      = toLower(coalesce(r.name, '')),
-      r.signature_norm = toLower(coalesce(r.signature, ''))
-} IN TRANSACTIONS OF 10000 ROWS
+# One auto-commit transaction per batch. A single
+# `CALL { MATCH (r:Routine) WHERE r.name_norm IS NULL ... } IN TRANSACTIONS`
+# still eagers the inner MATCH on Community and exceeds
+# `dbms.memory.transaction.total.max` (~4g) on ~1.5M Routine nodes.
+_ROUTINE_NORM_BACKFILL_BATCH = """
+MATCH (r:Routine)
+WHERE r.name_norm IS NULL
+WITH r LIMIT $limit
+SET r.name_norm      = toLower(coalesce(r.name, '')),
+    r.signature_norm = toLower(coalesce(r.signature, ''))
+RETURN count(r) AS updated
 """
+ROUTINE_NORM_BACKFILL_BATCH_SIZE: int = 2000
 
 # Substring-search accelerators. Unlike the correctness schema above these are optional:
 # a missing or POPULATING index only means the matching `contains` query runs as a scan,
@@ -313,6 +319,33 @@ def _routine_schema_version(session) -> int:
     return int(record["version"])
 
 
+def backfill_routine_norm_fields(
+    session,
+    *,
+    batch_size: int = ROUTINE_NORM_BACKFILL_BATCH_SIZE,
+) -> int:
+    """Set `name_norm` / `signature_norm` in small auto-commit batches.
+
+    Restartable: each batch only touches `WHERE r.name_norm IS NULL`. Returns the
+    number of updated nodes.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    total = 0
+    while True:
+        record = session.run(
+            _ROUTINE_NORM_BACKFILL_BATCH, limit=batch_size,
+        ).single()
+        updated = int(record["updated"]) if record and record["updated"] is not None else 0
+        total += updated
+        if updated == 0:
+            return total
+        if total % (batch_size * 20) < batch_size:
+            logger.info("Routine search schema: backfilled %s rows", total)
+        if updated < batch_size:
+            return total
+
+
 def ensure_routine_search_schema(
     session,
     *,
@@ -340,12 +373,13 @@ def ensure_routine_search_schema(
     try:
         if _routine_schema_version(session) < ROUTINE_SEARCH_SCHEMA_VERSION:
             logger.info("Routine search schema: backfilling name_norm/signature_norm")
-            session.run(_ROUTINE_NORM_BACKFILL)
+            updated = backfill_routine_norm_fields(session)
             session.run(
                 "MERGE (s:GraphSchemaState {key: $key}) SET s.version = $version",
-                key=ROUTINE_SEARCH_SCHEMA_KEY, version=ROUTINE_SEARCH_SCHEMA_VERSION,
+                key=ROUTINE_SEARCH_SCHEMA_KEY,
+                version=ROUTINE_SEARCH_SCHEMA_VERSION,
             )
-            logger.info("Routine search schema: backfill complete")
+            logger.info("Routine search schema: backfill complete (%s rows)", updated)
 
         session.run(
             f"CREATE INDEX {IDX_ROUTINE_NAME_NORM} IF NOT EXISTS "

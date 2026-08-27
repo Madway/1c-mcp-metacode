@@ -113,6 +113,17 @@ docker compose up -d --force-recreate <имя-сервиса>
 `GET /status` и инструмент `get_indexing_status`. Если эмбеддинг-провайдер был недоступен,
 следующий scheduled-цикл делает один ограниченный recovery-probe (`EMBEDDING_STARTUP_PROBE_TIMEOUT_SECONDS`)
 и поднимает vector-индексы, не устраивая heartbeat на здоровом процессе.
+Routine- и metadata-description очереди scheduled-цикла выполняются одним aggregate EMBEDDING-pass:
+успех поздней подфазы не может скрыть ошибку ранней, а terminal `completed` публикуется только после
+успеха всех включённых очередей.
+После записи дельты узкий object-summary pass (recoil) может создать сводки у новых
+объектов и, при `OBJECT_SUMMARY_REGENERATE_ON_OBJECT_CHANGE=true`, обновить устаревшие
+по `object_hash`. Если metadata, расширения, artifacts или post-linking завершились частично, recoil
+откладывает S0/S1 до полного следующего цикла и разрешает только независимый S2 recovery. Retry,
+channel pause, отдельные create-cursors основной конфигурации/расширений и стартовая позиция
+fair-очереди хранятся в incremental SQLite, поэтому poison-head и перезапуск не вызывают голодание
+следующих кандидатов. Первоначальный create может выполняться без hash, но автоматический refresh
+без подтверждённого hash запрещён.
 
 ### Full reconcile
 
