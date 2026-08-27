@@ -565,23 +565,20 @@ class IncrementalLoadingScheduler(threading.Thread):
                         embedding_availability=embedding_availability,
                     )
             elif description_work_needed and not known_unavailable:
-                if routine_doc_ids and getattr(
-                    self.settings_obj, "enable_routine_description_embedding", False,
-                ):
-                    self._run_post_sync_routine_embedding_pass(
-                        embedding_availability=embedding_availability,
-                    )
-                if embedding_repass_needed and getattr(
-                    self.settings_obj, "enable_metadata_description_embedding", False,
-                ):
-                    self._run_post_sync_embedding_pass(
-                        embedding_availability=embedding_availability,
-                    )
+                # Routine and metadata descriptions deliberately share one
+                # VectorIndexer pass/status generation.  Running the two public
+                # single-phase entry points in sequence lets a clean metadata
+                # phase replace a failed routine generation, hiding the failure
+                # from the next scheduled recovery cycle.
+                self._run_post_sync_embedding_recovery(
+                    embedding_availability=embedding_availability,
+                )
 
             if getattr(self.settings_obj, "object_summary_enabled", False):
                 self._run_post_sync_object_summary_pass(
                     state,
                     report,
+                    graph_complete_for_summary=(errors == 0),
                     embedding_availability=embedding_availability,
                 )
 
@@ -1251,6 +1248,7 @@ class IncrementalLoadingScheduler(threading.Thread):
         state: IncrementalLoadingState,
         report: IncrementalReport,
         *,
+        graph_complete_for_summary: bool = True,
         embedding_availability=None,
     ) -> bool:
         """Run bounded object-summary reconciliation outside scheduler_lock."""
@@ -1260,6 +1258,7 @@ class IncrementalLoadingScheduler(threading.Thread):
                 self.loader.driver,
                 state,
                 report,
+                graph_complete_for_summary=graph_complete_for_summary,
                 embedding_availability=embedding_availability,
             )
             return bool(stats.hash_backfilled or stats.succeeded)

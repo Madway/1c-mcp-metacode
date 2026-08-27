@@ -49,6 +49,11 @@ class SummaryPassStats:
     profile_policy_missing_skipped: int = 0
     integrity_skipped: int = 0
     create_queued: int = 0
+    create_scanned: int = 0
+    create_blocked: int = 0
+    create_backoff: int = 0
+    create_hashless: int = 0
+    due_queued: int = 0
     refresh_queued: int = 0
     succeeded: int = 0
     failed: int = 0
@@ -194,16 +199,16 @@ def run_hash_baseline(
     return totals
 
 
-def _candidate_allowed(
+def _candidate_eligibility(
     state: IncrementalLoadingState, candidate: SummaryCandidate, *, now: int,
-) -> bool:
+) -> tuple[bool, str]:
     retry = state.get_object_summary_retry(
         source_type=candidate.source_type,
         object_qn=candidate.qualified_name,
         target_hash=candidate.target_hash,
     )
     if not retry:
-        return True
+        return True, "eligible"
     if retry.get("status") == "blocked":
         logger.warning(
             "Object summary retry_blocked: qn=%s target_hash=%s failures=%s",
@@ -211,9 +216,17 @@ def _candidate_allowed(
             candidate.target_hash,
             retry.get("failure_count"),
         )
-        return False
+        return False, "blocked"
     next_retry_at = retry.get("next_retry_at")
-    return next_retry_at is None or int(next_retry_at) <= now
+    if next_retry_at is not None and int(next_retry_at) > now:
+        return False, "backoff"
+    return True, "eligible"
+
+
+def _candidate_allowed(
+    state: IncrementalLoadingState, candidate: SummaryCandidate, *, now: int,
+) -> bool:
+    return _candidate_eligibility(state, candidate, now=now)[0]
 
 
 def _reconcile_rows(
@@ -296,90 +309,224 @@ def _collect_create_candidates(
     stats: SummaryPassStats,
 ) -> List[SummaryCandidate]:
     categories = sorted(_categories())
-    rows = q.list_generation_candidates(
-        driver,
-        project_name=state.project_name,
-        categories=categories,
-        limit=limit,
+    page_size = max(1, int(limit))
+    now = int(time.time())
+
+    def _candidate(row: Dict[str, Any]) -> Optional[SummaryCandidate]:
+        qn = str(row.get("qualified_name") or "")
+        if not qn:
+            return None
+        resolved = _lookup_hash(state, qn)
+        if resolved is None:
+            # Incremental state is optional.  A missing hash must not suppress
+            # first-time summary creation forever; the result is simply written
+            # without object_hash and a later baseline can backfill it without
+            # another LLM call.  Hash-based refresh remains unavailable until
+            # a real state row exists.
+            return SummaryCandidate(
+                qualified_name=qn,
+                action="create",
+                source_type="",
+                target_hash="",
+            )
+        source_type, target_hash = resolved
+        return SummaryCandidate(
+            qualified_name=qn,
+            action="create",
+            source_type=source_type,
+            target_hash=target_hash,
+        )
+
+    def _scan_scope(queue: str, fetch_page) -> List[SummaryCandidate]:
+        cursor_before = state.get_object_summary_s1_cursor(queue)
+        cursor = cursor_before
+        seen: set[str] = set()
+        eligible: List[SummaryCandidate] = []
+        wrapped = False
+        while len(eligible) < page_size and not wrapped:
+            rows = fetch_page(after_qn=cursor, limit=page_size)
+            if not rows:
+                break
+            advanced = False
+            for row in rows:
+                qn = str(row.get("qualified_name") or "")
+                if not qn:
+                    continue
+                if qn in seen:
+                    wrapped = True
+                    break
+                seen.add(qn)
+                advanced = True
+                cursor = qn
+                stats.create_scanned += 1
+                candidate = _candidate(row)
+                if candidate is None:
+                    continue
+                allowed, reason = _candidate_eligibility(
+                    state, candidate, now=now,
+                )
+                if not allowed:
+                    if reason == "blocked":
+                        stats.create_blocked += 1
+                    else:
+                        stats.create_backoff += 1
+                    continue
+                eligible.append(candidate)
+                stats.create_queued += 1
+                if not candidate.target_hash:
+                    stats.create_hashless += 1
+                logger.info(
+                    "Object summary %screate_queued: qn=%s",
+                    "hashless_" if not candidate.target_hash else "",
+                    qn,
+                )
+                if len(eligible) >= page_size:
+                    break
+            if cursor != state.get_object_summary_s1_cursor(queue):
+                state.set_object_summary_s1_cursor(queue, cursor)
+            if not advanced:
+                break
+        logger.info(
+            "Object summary create scan: queue=%s scanned=%d eligible=%d "
+            "cursor_before=%s cursor_after=%s",
+            queue, len(seen), len(eligible), cursor_before, cursor,
+        )
+        return eligible
+
+    base_rows = _scan_scope(
+        "base_create",
+        lambda **kwargs: q.list_generation_candidates_rotating(
+            driver,
+            project_name=state.project_name,
+            categories=categories,
+            **kwargs,
+        ),
     )
-    if settings.object_summary_generate_for_extensions and len(rows) < limit:
+
+    extension_rows: List[SummaryCandidate] = []
+    if settings.object_summary_generate_for_extensions:
         ext_names = list(settings.object_summary_extension_names or []) or ["*"]
         only_own = (settings.object_summary_extension_object_scope or "own").lower() != "all"
-        rows.extend(
-            q.list_extension_objects(
+        extension_rows = _scan_scope(
+            "extension_create",
+            lambda **kwargs: q.list_extension_objects_rotating(
                 driver,
                 project_name=state.project_name,
                 extension_names=ext_names,
                 only_own=only_own,
                 categories=categories,
-                limit=limit - len(rows),
-            )
+                **kwargs,
+            ),
         )
+
+    # Interleave base and extension windows. `_process_candidates` persists the
+    # unspent tail before applying max_objects, so neither scope can monopolize
+    # every pass.
     result: List[SummaryCandidate] = []
-    for row in rows:
-        qn = str(row.get("qualified_name") or "")
-        resolved = _lookup_hash(state, qn)
-        if resolved is None:
-            stats.hash_missing_skipped += 1
-            logger.warning(
-                "Object summary create skipped without object hash: qn=%s", qn,
-            )
-            continue
-        source_type, target_hash = resolved
-        result.append(
-            SummaryCandidate(
-                qualified_name=qn,
-                action="create",
-                source_type=source_type,
-                target_hash=target_hash,
-            )
-        )
-        stats.create_queued += 1
-        logger.info("Object summary create_queued: qn=%s", qn)
+    for idx in range(max(len(base_rows), len(extension_rows))):
+        if idx < len(base_rows):
+            result.append(base_rows[idx])
+        if idx < len(extension_rows):
+            result.append(extension_rows[idx])
     return result
 
 
-def _merge_due_retries(
+def _collect_due_retries(
     driver,
     state: IncrementalLoadingState,
-    candidates: Dict[str, SummaryCandidate],
     *,
     limit: int,
-) -> None:
+) -> List[SummaryCandidate]:
     due = state.list_due_object_summary_retries(limit=limit)
     if not due:
-        return
+        return []
     rows = q.get_generation_objects_by_qns(
         driver,
         project_name=state.project_name,
         qualified_names=[item["object_qn"] for item in due],
     )
     rows_by_qn = {str(row["qualified_name"]): row for row in rows}
+    candidates: List[SummaryCandidate] = []
     for item in due:
         qn = str(item["object_qn"])
         row = rows_by_qn.get(qn)
         if row is None:
             state.clear_object_summary_retry(object_qn=qn)
             continue
-        resolved = _lookup_hash(state, qn, str(item["source_type"]))
+        retry_source_type = str(item["source_type"] or "")
+        retry_target_hash = str(item["target_hash"] or "")
+        resolved = _lookup_hash(state, qn, retry_source_type or None)
         if resolved is None:
-            continue
-        source_type, current_hash = resolved
-        if current_hash != str(item["target_hash"]):
-            state.clear_object_summary_retry(object_qn=qn)
-            continue
+            if retry_target_hash:
+                continue
+            source_type, current_hash = "", ""
+        else:
+            source_type, current_hash = resolved
+            if retry_target_hash and current_hash != retry_target_hash:
+                # Replace the stale retry identity with the new freshness
+                # target. `_process_candidates` persists the replacement before
+                # spending the bounded execution budget.
+                state.clear_object_summary_retry(object_qn=qn)
+            elif not retry_target_hash:
+                # State appeared after a hashless failure.  Replace the old
+                # retry identity with the real freshness target in this pass.
+                state.clear_object_summary_retry(object_qn=qn)
         action: Literal["create", "refresh"] = (
             "create" if not row.get("object_summary_path") else str(item["action"])
         )  # type: ignore[assignment]
-        candidates.setdefault(
-            qn,
+        if action == "refresh" and not current_hash:
+            # Never refresh an existing summary without a freshness target.
+            continue
+        candidates.append(
             SummaryCandidate(
                 qualified_name=qn,
                 action=action,
                 source_type=source_type,
                 target_hash=current_hash,
-            ),
+            )
         )
+    return candidates
+
+
+def _fair_candidate_order(
+    state: IncrementalLoadingState,
+    *,
+    due: Iterable[SummaryCandidate],
+    refresh: Iterable[SummaryCandidate],
+    create: Iterable[SummaryCandidate],
+) -> List[SummaryCandidate]:
+    """Round-robin queue classes with a persistent starting position.
+
+    Persistence matters when ``max_objects_per_pass=1``: always starting with
+    due retry would otherwise fix create starvation by introducing refresh
+    starvation.  Dedupe keeps the first (strongest) action in the rotating
+    order, and `_process_candidates` persists every unspent eligible item.
+    """
+    # Claim duplicates by obligation before rotating queue classes. A refresh
+    # or create copy must never displace an already-due retry for the same QN.
+    claimed: set[str] = set()
+    queues: List[List[SummaryCandidate]] = []
+    for source in (due, refresh, create):
+        queue: List[SummaryCandidate] = []
+        for candidate in source:
+            if candidate.qualified_name in claimed:
+                continue
+            claimed.add(candidate.qualified_name)
+            queue.append(candidate)
+        queues.append(queue)
+    start = state.get_object_summary_s1_queue_cursor()
+    ordered_queues = queues[start:] + queues[:start]
+    state.set_object_summary_s1_queue_cursor((start + 1) % len(queues))
+    result: List[SummaryCandidate] = []
+    index = 0
+    while any(index < len(queue) for queue in ordered_queues):
+        for queue in ordered_queues:
+            if index >= len(queue):
+                continue
+            candidate = queue[index]
+            result.append(candidate)
+        index += 1
+    return result
 
 
 def _process_candidates(
@@ -483,7 +630,10 @@ def _process_candidates(
         error_class = str(result.error_class or "object")
         error = str(result.error or "summary_generation_failed")
         if error_class == "changed":
-            state.clear_object_summary_retry(object_qn=candidate.qualified_name)
+            # Keep the zero-failure retry identity due. On the next pass
+            # `_collect_due_retries` either retries a transient read failure or
+            # replaces it with the object's new hash without incrementing the
+            # object failure/block counters.
             logger.info(
                 "Object summary candidate changed during generation; deferred: qn=%s",
                 candidate.qualified_name,
@@ -612,6 +762,7 @@ def run_scheduled_object_summary_pass(
     state: IncrementalLoadingState,
     report: Any,
     *,
+    graph_complete_for_summary: bool = True,
     embedding_availability=None,
 ) -> SummaryPassStats:
     """Run hash reconciliation and bounded S1/S2 after a scheduled recoil cycle."""
@@ -627,6 +778,62 @@ def run_scheduled_object_summary_pass(
     )
     try:
         try:
+            if not graph_complete_for_summary:
+                # Hash reconciliation is part of the freshness decision, not a
+                # harmless bookkeeping pass.  Accepting hashes after a partial
+                # metadata/artifact/post-linking cycle can make an incomplete
+                # profile look current forever.  Existing summaries may still
+                # regain a missing embedding because S2 does not read the graph
+                # profile used by S1.
+                limit = max(
+                    1,
+                    int(
+                        settings.object_summary_scheduled_max_objects_per_pass
+                        or 20
+                    ),
+                )
+                stats.deferred += 1
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    generation,
+                    phase="S1",
+                    note="object_s1_deferred_partial_sync",
+                    done=0,
+                    total=1,
+                    deferred=stats.deferred,
+                )
+                s2_result = _run_bounded_s2_catchup(
+                    driver,
+                    state,
+                    limit=limit,
+                    status_generation=generation,
+                    embedding_availability=embedding_availability,
+                )
+                error_code = "partial_failure"
+                if s2_result is False:
+                    stats.failed += 1
+                    error_code = "unexpected_error"
+                elif s2_result is not None:
+                    stats.failed += int(s2_result.failed)
+                    stats.deferred += int(s2_result.deferred)
+                    error_code = str(s2_result.error_code or error_code)
+                index_status.finish(
+                    "OBJECT_SUMMARY",
+                    generation,
+                    "failed",
+                    error_code,
+                    phase="S1",
+                    done=0,
+                    total=1,
+                    failed=stats.failed,
+                    deferred=stats.deferred,
+                    note="object_s1_deferred_partial_sync",
+                )
+                logger.warning(
+                    "Object summary S0/S1 deferred: incremental graph is incomplete"
+                )
+                return stats
+
             baseline_needed = not state.is_object_summary_hash_baseline_complete(
                 HASH_BASELINE_VERSION
             )
@@ -715,14 +922,17 @@ def run_scheduled_object_summary_pass(
                     )
                 return stats
 
-            ordered: Dict[str, SummaryCandidate] = {}
-            for candidate in _collect_create_candidates(
+            create = _collect_create_candidates(
                 driver, state, limit=limit, stats=stats,
-            ):
-                ordered[candidate.qualified_name] = candidate
-            for candidate in refresh:
-                ordered.setdefault(candidate.qualified_name, candidate)
-            _merge_due_retries(driver, state, ordered, limit=limit)
+            )
+            due = _collect_due_retries(driver, state, limit=limit)
+            stats.due_queued = len(due)
+            ordered = _fair_candidate_order(
+                state,
+                due=due,
+                refresh=refresh,
+                create=create,
+            )
             unresolved_now = (
                 stats.hash_missing_skipped
                 + stats.profile_policy_missing_skipped
@@ -746,7 +956,7 @@ def run_scheduled_object_summary_pass(
             _process_candidates(
                 driver,
                 state,
-                ordered.values(),
+                ordered,
                 stats=stats,
                 max_objects=limit,
                 status_generation=generation,
@@ -791,11 +1001,14 @@ def run_scheduled_object_summary_pass(
                     "OBJECT_SUMMARY", generation, "completed",
                 )
             logger.info(
-                "Object summary recoil done: create_queued=%d refresh_queued=%d "
-                "succeeded=%d failed=%d deferred=%d retry_blocked=%d "
-                "channel_paused=%s",
-                stats.create_queued, stats.refresh_queued, stats.succeeded,
-                stats.failed, stats.deferred, stats.retry_blocked,
+                "Object summary recoil done: create_scanned=%d create_queued=%d "
+                "create_blocked=%d create_backoff=%d create_hashless=%d "
+                "refresh_queued=%d due_queued=%d succeeded=%d failed=%d "
+                "deferred=%d retry_blocked=%d channel_paused=%s",
+                stats.create_scanned, stats.create_queued,
+                stats.create_blocked, stats.create_backoff,
+                stats.create_hashless, stats.refresh_queued, stats.due_queued,
+                stats.succeeded, stats.failed, stats.deferred, stats.retry_blocked,
                 stats.channel_paused,
             )
             return stats

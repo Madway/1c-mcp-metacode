@@ -280,9 +280,8 @@ def _filter_startup_candidates_by_retry(
             qn = str(obj.get("qualified_name") or "")
             source_type = str(obj.get("object_hash_source_type") or "")
             target_hash = str(obj.get("object_hash") or "")
-            if not qn or not source_type or not target_hash:
+            if not qn:
                 skipped.append(qn)
-                logger.warning("Startup S1 skipped without object hash: qn=%s", qn)
                 continue
             retry = state.get_object_summary_retry(
                 source_type=source_type,
@@ -329,8 +328,6 @@ def _persist_startup_retry_outcomes(
                 continue
             source_type = str(obj.get("object_hash_source_type") or "")
             target_hash = str(obj.get("object_hash") or "")
-            if not source_type or not target_hash:
-                continue
             state.record_object_summary_failure(
                 source_type=source_type,
                 object_qn=qn,
@@ -2130,6 +2127,67 @@ def _run_single_object_summary_job_owned(
     max_attempts_override: Optional[int] = None,
     embed: bool = True,
 ) -> SingleObjectJobResult:
+    """Own the incremental-state lifecycle for one complete manual/S1 job."""
+    local_state = None
+    state_for_job = incremental_state
+    if state_for_job is None:
+        try:
+            from incremental.state import IncrementalLoadingState
+            local_state = IncrementalLoadingState(
+                Path(settings.incremental_loading_state_path), project_name,
+            )
+            state_for_job = local_state
+        except Exception as exc:
+            if expected_object_hash:
+                logger.warning(
+                    "Object freshness state unavailable for %s: %s",
+                    qualified_name, exc,
+                )
+                return SingleObjectJobResult(
+                    ok=False, qualified_name=qualified_name, action=action,
+                    archive_dir=None, published=False, embedding_ok=False,
+                    error="object_freshness_state_unavailable",
+                    error_class="changed",
+                )
+            logger.warning(
+                "Object hash state unavailable; continuing unverified create for %s: %s",
+                qualified_name, exc,
+            )
+    try:
+        return _run_single_object_summary_job_with_state(
+            driver,
+            project_name=project_name,
+            qualified_name=qualified_name,
+            action=action,
+            progress_cb=progress_cb,
+            expected_object_hash=expected_object_hash,
+            expected_source_type=expected_source_type,
+            incremental_state=state_for_job,
+            max_attempts_override=max_attempts_override,
+            embed=embed,
+        )
+    finally:
+        if local_state is not None:
+            try:
+                local_state.close()
+            except Exception:
+                logger.exception(
+                    "Closing object freshness state failed for %s", qualified_name,
+                )
+
+
+def _run_single_object_summary_job_with_state(
+    driver, *,
+    project_name: str,
+    qualified_name: str,
+    action: Literal["create", "refresh"],
+    progress_cb: Optional[Callable[[str], None]] = None,
+    expected_object_hash: Optional[str] = None,
+    expected_source_type: Optional[str] = None,
+    incremental_state: Any = None,
+    max_attempts_override: Optional[int] = None,
+    embed: bool = True,
+) -> SingleObjectJobResult:
     """Manual single-object summary job entrypoint.
 
     Owns the contract described in plan §6.1: archive (refresh only),
@@ -2164,27 +2222,38 @@ def _run_single_object_summary_job_owned(
     # Every newly generated meta.json should carry the hash used as its
     # freshness baseline. Manual/startup callers may omit it; resolve a unique
     # scope from incremental SQLite best-effort.
-    if expected_object_hash is None:
-        local_state = None
+    if expected_object_hash is None and incremental_state is not None:
         try:
-            state_for_lookup = incremental_state
-            if state_for_lookup is None:
-                from incremental.state import IncrementalLoadingState
-                state_for_lookup = local_state = IncrementalLoadingState(
-                    Path(settings.incremental_loading_state_path), project_name,
-                )
-            resolved = state_for_lookup.get_object_hash_by_qn(
+            resolved = incremental_state.get_object_hash_by_qn(
                 qualified_name, preferred_source_type=expected_source_type,
             )
             if resolved is not None:
                 expected_source_type, expected_object_hash = resolved
         except Exception:
             logger.exception("Object hash lookup failed for %s", qualified_name)
-        finally:
-            if local_state is not None:
-                local_state.close()
     if expected_object_hash:
         obj_row["object_hash"] = expected_object_hash
+
+    def _freshness_is_current(stage: str) -> bool:
+        if not expected_object_hash:
+            return True
+        if incremental_state is None:
+            logger.warning(
+                "Object freshness check has no state: qn=%s stage=%s",
+                qualified_name, stage,
+            )
+            return False
+        try:
+            current = incremental_state.get_object_hash_by_qn(
+                qualified_name, preferred_source_type=expected_source_type,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Object freshness lookup failed: qn=%s stage=%s error=%s",
+                qualified_name, stage, exc,
+            )
+            return False
+        return current is not None and current[1] == expected_object_hash
 
     llm = get_object_summary_llm()
     if llm is None:
@@ -2275,20 +2344,12 @@ def _run_single_object_summary_job_owned(
     # Optimistic freshness check. Scheduled recoil passes release their graph
     # lock before LLM, so never stamp a result with a hash that changed while
     # the profile was being generated.
-    if expected_object_hash and incremental_state is not None:
-        try:
-            current = incremental_state.get_object_hash_by_qn(
-                qualified_name, preferred_source_type=expected_source_type,
-            )
-        except Exception as exc:
-            logger.warning("Post-build object hash lookup failed for %s: %s", qualified_name, exc)
-            current = None
-        if current is None or current[1] != expected_object_hash:
-            return SingleObjectJobResult(
-                ok=False, qualified_name=qualified_name, action=action,
-                archive_dir=archive_dir, published=False, embedding_ok=False,
-                error="object_changed_during_generation", error_class="changed",
-            )
+    if not _freshness_is_current("post_build"):
+        return SingleObjectJobResult(
+            ok=False, qualified_name=qualified_name, action=action,
+            archive_dir=archive_dir, published=False, embedding_ok=False,
+            error="object_changed_during_generation", error_class="changed",
+        )
 
     _emit("write")
     try:
@@ -2300,6 +2361,17 @@ def _run_single_object_summary_job_owned(
             ok=False, qualified_name=qualified_name, action=action,
             archive_dir=archive_dir, published=False, embedding_ok=False,
             error=f"write_failed: {exc}", error_class="storage",
+        )
+
+    # Disk publication and Neo4j publication are separate operations. Recheck
+    # at the last possible point and restore the archived refresh if the object
+    # changed after the first post-LLM check.
+    if not _freshness_is_current("pre_publish"):
+        _restore_and_force_clear_on_failure()
+        return SingleObjectJobResult(
+            ok=False, qualified_name=qualified_name, action=action,
+            archive_dir=archive_dir, published=False, embedding_ok=False,
+            error="object_changed_during_generation", error_class="changed",
         )
 
     _emit("publish")

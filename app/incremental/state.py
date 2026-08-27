@@ -1218,6 +1218,37 @@ class IncrementalLoadingState:
             now=now,
         )
 
+    def get_object_summary_s1_cursor(self, queue: str) -> str:
+        key = f"s1_cursor:{str(queue or '').strip().lower()}"
+        state = self._get_object_summary_control(key)
+        return str((state or {}).get("qualified_name") or "")
+
+    def set_object_summary_s1_cursor(
+        self, queue: str, qualified_name: str, *, now: Optional[int] = None,
+    ) -> None:
+        key = f"s1_cursor:{str(queue or '').strip().lower()}"
+        self._set_object_summary_control(
+            key,
+            {"qualified_name": str(qualified_name or "")},
+            now=now,
+        )
+
+    def get_object_summary_s1_queue_cursor(self) -> int:
+        state = self._get_object_summary_control("s1_queue_cursor")
+        try:
+            return max(0, int((state or {}).get("queue_index") or 0)) % 3
+        except (TypeError, ValueError):
+            return 0
+
+    def set_object_summary_s1_queue_cursor(
+        self, queue_index: int, *, now: Optional[int] = None,
+    ) -> None:
+        self._set_object_summary_control(
+            "s1_queue_cursor",
+            {"queue_index": max(0, int(queue_index)) % 3},
+            now=now,
+        )
+
     def get_object_summary_retry(
         self, *, source_type: str, object_qn: str, target_hash: str,
     ) -> Optional[Dict[str, Any]]:

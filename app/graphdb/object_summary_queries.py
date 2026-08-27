@@ -57,6 +57,51 @@ def list_generation_candidates(
         return [dict(r) for r in rows]
 
 
+def list_generation_candidates_rotating(
+    driver, *, project_name: str, categories: List[str], after_qn: str,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Return one deterministic base-create window and wrap after the tail.
+
+    The caller persists ``after_qn`` between scheduled passes.  Advancing the
+    cursor even when every row is blocked/backoff prevents a poison head page
+    from hiding the rest of the project forever.
+    """
+    if not categories:
+        return []
+    size = max(1, int(limit))
+
+    def _fetch(operator: str, cursor: str, fetch_limit: int) -> List[Dict[str, Any]]:
+        with driver.session(database=settings.neo4j_database) as session:
+            rows = session.run(
+                f"""
+                MATCH (m:MetadataObject)
+                WHERE m.project_name = $project_name
+                  AND m.category_name IN $categories
+                  AND (m.object_summary_path IS NULL OR m.object_summary_path = '')
+                  AND NOT m.config_name CONTAINS '$ext$'
+                  AND m.qualified_name {operator} $cursor
+                RETURN m.qualified_name AS qualified_name,
+                       m.category_name AS category,
+                       m.name AS name,
+                       m.config_name AS config_name
+                ORDER BY m.qualified_name
+                LIMIT $limit
+                """,
+                project_name=project_name,
+                categories=list(categories),
+                cursor=cursor,
+                limit=fetch_limit,
+            )
+            return [dict(row) for row in rows]
+
+    cursor = str(after_qn or "")
+    first = _fetch(">", cursor, size)
+    if not cursor or len(first) >= size:
+        return first
+    return first + _fetch("<=", cursor, size - len(first))
+
+
 def count_generation_candidates(
     driver, *, project_name: str, categories: List[str],
 ) -> int:
@@ -987,6 +1032,60 @@ def list_extension_objects(
     with driver.session(database=settings.neo4j_database) as session:
         rows = session.run(cypher, **params)
         return [dict(r) for r in rows]
+
+
+def list_extension_objects_rotating(
+    driver, *, project_name: str, extension_names: Optional[List[str]] = None,
+    only_own: bool = True, categories: Optional[List[str]] = None,
+    after_qn: str, limit: int,
+) -> List[Dict[str, Any]]:
+    """Return one deterministic extension-create window with wrap-around."""
+    size = max(1, int(limit))
+    use_names_filter = bool(extension_names) and extension_names != ["*"]
+    own_clause = (
+        "AND (m.`ПринадлежностьОбъекта` = 'Собственный' "
+        "     OR NOT EXISTS { MATCH (m)-[:ADOPTED_FROM]->(:MetadataObject) })"
+        if only_own
+        else ""
+    )
+    names_clause = "AND m.config_name IN $ext_names" if use_names_filter else ""
+    cats_clause = "AND m.category_name IN $categories" if categories else ""
+
+    def _fetch(operator: str, cursor: str, fetch_limit: int) -> List[Dict[str, Any]]:
+        cypher = f"""
+            MATCH (m:MetadataObject)
+            WHERE m.project_name = $project_name
+              AND m.config_name CONTAINS '$ext$'
+              {names_clause}
+              {cats_clause}
+              {own_clause}
+              AND (m.object_summary_path IS NULL OR m.object_summary_path = '')
+              AND m.qualified_name {operator} $cursor
+            RETURN m.qualified_name AS qualified_name,
+                   m.category_name AS category,
+                   m.name AS name,
+                   m.config_name AS config_name
+            ORDER BY m.qualified_name
+            LIMIT $limit
+        """
+        params: Dict[str, Any] = {
+            "project_name": project_name,
+            "cursor": cursor,
+            "limit": fetch_limit,
+        }
+        if use_names_filter:
+            params["ext_names"] = list(extension_names or [])
+        if categories:
+            params["categories"] = list(categories)
+        with driver.session(database=settings.neo4j_database) as session:
+            rows = session.run(cypher, **params)
+            return [dict(row) for row in rows]
+
+    cursor = str(after_qn or "")
+    first = _fetch(">", cursor, size)
+    if not cursor or len(first) >= size:
+        return first
+    return first + _fetch("<=", cursor, size - len(first))
 
 
 def count_extension_objects(

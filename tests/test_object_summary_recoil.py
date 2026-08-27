@@ -25,6 +25,7 @@ from graphdb.object_summary_pipeline import (  # noqa: E402
     _filter_startup_candidates_by_retry,
     _run_single_object_summary_job_owned,
 )
+from graphdb import object_summary_queries  # noqa: E402
 from graphdb.embedding_service import EmbeddingAvailability  # noqa: E402
 from config import settings  # noqa: E402
 from incremental.state import IncrementalLoadingState  # noqa: E402
@@ -35,6 +36,8 @@ from object_summary.recoil import (  # noqa: E402
     SummaryCandidate,
     SummaryPassStats,
     _collect_create_candidates,
+    _collect_due_retries,
+    _fair_candidate_order,
     _process_candidates,
     _read_profile_size_policy,
     _run_bounded_s2_catchup,
@@ -126,6 +129,15 @@ class ObjectSummaryStateTests(unittest.TestCase):
         self.assertEqual(500, pause["next_probe_at"])
         self.state.clear_object_summary_channel_pause()
         self.assertIsNone(self.state.get_object_summary_channel_pause())
+
+        self.assertEqual("", self.state.get_object_summary_s1_cursor("base_create"))
+        self.state.set_object_summary_s1_cursor("base_create", "Q-10", now=30)
+        self.assertEqual(
+            "Q-10", self.state.get_object_summary_s1_cursor("base_create"),
+        )
+        self.assertEqual(0, self.state.get_object_summary_s1_queue_cursor())
+        self.state.set_object_summary_s1_queue_cursor(2, now=40)
+        self.assertEqual(2, self.state.get_object_summary_s1_queue_cursor())
 
 
 class ObjectSummaryPolicyTests(unittest.TestCase):
@@ -310,7 +322,7 @@ class ObjectSummaryRecoilTests(unittest.TestCase):
         self.assertEqual(0, retry["failure_count"])
         self.assertEqual("pending", retry["status"])
 
-    def test_scheduled_create_without_hash_is_skipped(self) -> None:
+    def test_scheduled_create_without_hash_is_eligible(self) -> None:
         rows = [{
             "qualified_name": "TEST/Config/Документы/БезХеша",
             "category": "Документы",
@@ -319,14 +331,244 @@ class ObjectSummaryRecoilTests(unittest.TestCase):
         }]
         stats = SummaryPassStats()
         with mock.patch(
-            "object_summary.recoil.q.list_generation_candidates",
+            "object_summary.recoil.q.list_generation_candidates_rotating",
             return_value=rows,
         ):
             candidates = _collect_create_candidates(
                 None, self.state, limit=10, stats=stats,
             )
-        self.assertEqual([], candidates)
-        self.assertEqual(1, stats.hash_missing_skipped)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("create", candidates[0].action)
+        self.assertEqual("", candidates[0].source_type)
+        self.assertEqual("", candidates[0].target_hash)
+        self.assertEqual(1, stats.create_queued)
+        self.assertEqual(0, stats.hash_missing_skipped)
+
+    def test_hashless_create_failure_uses_persistent_backoff(self) -> None:
+        candidate = SummaryCandidate(
+            qualified_name="TEST/Config/Документы/БезХеша",
+            action="create",
+            source_type="",
+            target_hash="",
+        )
+        failed = SingleObjectJobResult(
+            ok=False,
+            qualified_name=candidate.qualified_name,
+            action="create",
+            archive_dir=None,
+            published=False,
+            embedding_ok=False,
+            error="invalid summary",
+            error_class="object",
+        )
+        with mock.patch(
+            "graphdb.object_summary_pipeline.run_single_object_summary_job",
+            return_value=failed,
+        ):
+            _process_candidates(
+                None, self.state, [candidate],
+                stats=SummaryPassStats(), max_objects=1,
+            )
+
+        retry = self.state.get_object_summary_retry(
+            source_type="",
+            object_qn=candidate.qualified_name,
+            target_hash="",
+        )
+        self.assertIsNotNone(retry)
+        self.assertEqual(1, retry["failure_count"])
+        self.assertEqual("pending", retry["status"])
+
+    def test_create_cursor_advances_past_blocked_head(self) -> None:
+        blocked_qn = "TEST/Config/Документы/А"
+        eligible_qn = "TEST/Config/Документы/Б"
+        self.state.record_object_summary_failure(
+            source_type="",
+            object_qn=blocked_qn,
+            target_hash="",
+            action="create",
+            error_class="object",
+            error="invalid",
+            max_failures=1,
+            now=1,
+        )
+        windows = [
+            [{
+                "qualified_name": blocked_qn,
+                "category": "Документы",
+                "name": "А",
+                "config_name": "Config",
+            }],
+            [{
+                "qualified_name": eligible_qn,
+                "category": "Документы",
+                "name": "Б",
+                "config_name": "Config",
+            }],
+        ]
+        success = SingleObjectJobResult(
+            ok=True,
+            qualified_name=eligible_qn,
+            action="create",
+            archive_dir=None,
+            published=True,
+            embedding_ok=True,
+        )
+        with (
+            mock.patch(
+                "object_summary.recoil.q.list_generation_candidates_rotating",
+                side_effect=windows,
+            ) as query,
+            mock.patch(
+                "graphdb.object_summary_pipeline.run_single_object_summary_job",
+                return_value=success,
+            ) as job,
+            mock.patch(
+                "graphdb.object_summary_pipeline.ObjectSummaryIndexer."
+                "_phase_s2_embed_for_qns",
+                new=mock.AsyncMock(return_value=None),
+            ),
+        ):
+            candidates = _collect_create_candidates(
+                None, self.state, limit=1, stats=SummaryPassStats(),
+            )
+            _process_candidates(
+                None, self.state, candidates,
+                stats=SummaryPassStats(), max_objects=1,
+            )
+
+        self.assertEqual(2, query.call_count)
+        self.assertEqual(blocked_qn, query.call_args_list[1].kwargs["after_qn"])
+        job.assert_called_once()
+        self.assertEqual(
+            eligible_qn, job.call_args.kwargs["qualified_name"],
+        )
+
+    def test_create_scan_advances_past_backoff_head(self) -> None:
+        backoff_qn = "TEST/Config/Документы/А"
+        eligible_qn = "TEST/Config/Документы/Б"
+        self.state.record_object_summary_failure(
+            source_type="",
+            object_qn=backoff_qn,
+            target_hash="",
+            action="create",
+            error_class="object",
+            error="invalid",
+            max_failures=3,
+            base_delay_seconds=100,
+            now=100,
+        )
+        windows = [
+            [{
+                "qualified_name": backoff_qn,
+                "category": "Документы",
+                "name": "А",
+                "config_name": "Config",
+            }],
+            [{
+                "qualified_name": eligible_qn,
+                "category": "Документы",
+                "name": "Б",
+                "config_name": "Config",
+            }],
+        ]
+        stats = SummaryPassStats()
+        with (
+            mock.patch(
+                "object_summary.recoil.q.list_generation_candidates_rotating",
+                side_effect=windows,
+            ),
+            mock.patch("object_summary.recoil.time.time", return_value=101),
+        ):
+            candidates = _collect_create_candidates(
+                None, self.state, limit=1, stats=stats,
+            )
+
+        self.assertEqual([eligible_qn], [item.qualified_name for item in candidates])
+        self.assertEqual(2, stats.create_scanned)
+        self.assertEqual(1, stats.create_backoff)
+        self.assertEqual(1, stats.create_queued)
+
+    def test_queue_class_start_rotates_when_budget_is_one(self) -> None:
+        due = [SummaryCandidate("D", "create", "xml", "d")]
+        refresh = [SummaryCandidate("R", "refresh", "xml", "r")]
+        create = [SummaryCandidate("C", "create", "xml", "c")]
+
+        first = _fair_candidate_order(
+            self.state, due=due, refresh=refresh, create=create,
+        )
+        second = _fair_candidate_order(
+            self.state, due=due, refresh=refresh, create=create,
+        )
+        third = _fair_candidate_order(
+            self.state, due=due, refresh=refresh, create=create,
+        )
+
+        self.assertEqual(
+            ["D", "R", "C"],
+            [
+                first[0].qualified_name,
+                second[0].qualified_name,
+                third[0].qualified_name,
+            ],
+        )
+
+    def test_fair_order_deduplicates_by_obligation(self) -> None:
+        due = [SummaryCandidate("Q", "refresh", "xml", "due")]
+        refresh = [SummaryCandidate("Q", "refresh", "xml", "refresh")]
+        create = [SummaryCandidate("Q", "create", "xml", "create")]
+        self.state.set_object_summary_s1_queue_cursor(2)
+
+        ordered = _fair_candidate_order(
+            self.state, due=due, refresh=refresh, create=create,
+        )
+
+        self.assertEqual(1, len(ordered))
+        self.assertEqual("due", ordered[0].target_hash)
+
+    def test_base_rotating_query_wraps_after_tail(self) -> None:
+        session = mock.MagicMock()
+        session.run.side_effect = [
+            [{"qualified_name": "Q3"}],
+            [{"qualified_name": "Q1"}],
+        ]
+        driver = mock.MagicMock()
+        driver.session.return_value.__enter__.return_value = session
+
+        rows = object_summary_queries.list_generation_candidates_rotating(
+            driver,
+            project_name="TEST",
+            categories=["Документы"],
+            after_qn="Q2",
+            limit=2,
+        )
+
+        self.assertEqual(["Q3", "Q1"], [row["qualified_name"] for row in rows])
+        self.assertIn("> $cursor", session.run.call_args_list[0].args[0])
+        self.assertIn("<= $cursor", session.run.call_args_list[1].args[0])
+
+    def test_extension_rotating_query_wraps_after_tail(self) -> None:
+        session = mock.MagicMock()
+        session.run.side_effect = [
+            [{"qualified_name": "E3"}],
+            [{"qualified_name": "E1"}],
+        ]
+        driver = mock.MagicMock()
+        driver.session.return_value.__enter__.return_value = session
+
+        rows = object_summary_queries.list_extension_objects_rotating(
+            driver,
+            project_name="TEST",
+            extension_names=["Ext"],
+            only_own=True,
+            categories=["Документы"],
+            after_qn="E2",
+            limit=2,
+        )
+
+        self.assertEqual(["E3", "E1"], [row["qualified_name"] for row in rows])
+        self.assertIn("> $cursor", session.run.call_args_list[0].args[0])
+        self.assertIn("<= $cursor", session.run.call_args_list[1].args[0])
 
     def test_storage_failure_retries_object_without_global_pause(self) -> None:
         candidate = SummaryCandidate(
@@ -578,6 +820,58 @@ class ObjectSummaryRecoilTests(unittest.TestCase):
         ]
         self.assertEqual("completed", task["status"])
 
+    def test_partial_sync_defers_s0_s1_but_still_runs_s2(self) -> None:
+        settings_obj = SimpleNamespace(
+            incremental_loading_enabled=True,
+            enable_routine_description_embedding=False,
+            enable_metadata_description_embedding=False,
+            enable_bsl_code_search=False,
+            object_summary_enabled=True,
+        )
+        index_status.init_from_settings(settings_obj)
+        state = mock.Mock()
+        s2_outcome = SimpleNamespace(
+            total=0,
+            done=0,
+            failed=0,
+            deferred=0,
+            complete=True,
+            error_code="",
+        )
+        with (
+            mock.patch.object(settings, "object_summary_enabled", True),
+            mock.patch.object(
+                settings, "object_summary_scheduled_max_objects_per_pass", 20,
+            ),
+            mock.patch("object_summary.recoil.try_acquire", return_value=True),
+            mock.patch("object_summary.recoil.release"),
+            mock.patch("object_summary.recoil.run_hash_baseline") as baseline,
+            mock.patch("object_summary.recoil._reconcile_rows") as reconcile,
+            mock.patch("object_summary.recoil._process_candidates") as process,
+            mock.patch(
+                "object_summary.recoil._run_bounded_s2_catchup",
+                return_value=s2_outcome,
+            ) as s2,
+        ):
+            stats = run_scheduled_object_summary_pass(
+                None,
+                state,
+                None,
+                graph_complete_for_summary=False,
+            )
+
+        baseline.assert_not_called()
+        reconcile.assert_not_called()
+        process.assert_not_called()
+        s2.assert_called_once()
+        self.assertEqual(1, stats.deferred)
+        task = index_status.build_status_payload()["background_tasks"][
+            "OBJECT_SUMMARY"
+        ]
+        self.assertEqual("failed", task["status"])
+        self.assertEqual("partial_failure", task["error_code"])
+        self.assertIn("не полностью", task["note"])
+
     def test_manual_mode_s2_outage_marks_failed(self) -> None:
         settings_obj = SimpleNamespace(
             incremental_loading_enabled=True,
@@ -657,6 +951,71 @@ class ObjectSummaryRecoilTests(unittest.TestCase):
         by_qn = {item["object_qn"]: item for item in due}
         self.assertEqual(1, by_qn[candidates[0].qualified_name]["failure_count"])
         self.assertEqual(0, by_qn[candidates[1].qualified_name]["failure_count"])
+
+    def test_changed_result_stays_due_without_failure_increment(self) -> None:
+        candidate = SummaryCandidate(
+            qualified_name="TEST/Config/Документы/Заказ",
+            action="refresh",
+            source_type="xml",
+            target_hash="hash-old",
+        )
+        changed = SingleObjectJobResult(
+            ok=False,
+            qualified_name=candidate.qualified_name,
+            action="refresh",
+            archive_dir=None,
+            published=False,
+            embedding_ok=False,
+            error="object_changed_during_generation",
+            error_class="changed",
+        )
+        stats = SummaryPassStats()
+        with mock.patch(
+            "graphdb.object_summary_pipeline.run_single_object_summary_job",
+            return_value=changed,
+        ):
+            _process_candidates(
+                None, self.state, [candidate], stats=stats, max_objects=1,
+            )
+
+        retry = self.state.get_object_summary_retry(
+            source_type="xml",
+            object_qn=candidate.qualified_name,
+            target_hash="hash-old",
+        )
+        self.assertIsNotNone(retry)
+        self.assertEqual(0, retry["failure_count"])
+        self.assertEqual("pending", retry["status"])
+        self.assertEqual(0, stats.failed)
+        self.assertEqual(1, stats.deferred)
+
+    def test_due_retry_replaces_changed_hash_identity(self) -> None:
+        qn = "TEST/Config/Документы/Заказ"
+        self.state.upsert_object_state("xml", qn, "hash-new", set())
+        self.state.queue_object_summary_retry(
+            source_type="xml",
+            object_qn=qn,
+            target_hash="hash-old",
+            action="refresh",
+            next_retry_at=0,
+            now=0,
+        )
+        with mock.patch(
+            "object_summary.recoil.q.get_generation_objects_by_qns",
+            return_value=[{
+                "qualified_name": qn,
+                "object_summary_path": "summary.json",
+            }],
+        ):
+            candidates = _collect_due_retries(None, self.state, limit=10)
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("hash-new", candidates[0].target_hash)
+        self.assertIsNone(
+            self.state.get_object_summary_retry(
+                source_type="xml", object_qn=qn, target_hash="hash-old",
+            )
+        )
 
     def test_refresh_does_not_clear_summary_fields_before_publish(self) -> None:
         qn = "TEST/Config/Документы/Заказ"
@@ -807,6 +1166,277 @@ class ObjectSummaryRecoilTests(unittest.TestCase):
         self.assertEqual("object_changed_during_generation", result.error)
         write.assert_not_called()
         publish.assert_not_called()
+
+    def test_local_state_detects_hash_change_during_llm_and_closes(self) -> None:
+        qn = "TEST/Config/Документы/Заказ"
+        state = mock.Mock()
+        state.get_object_hash_by_qn.side_effect = [
+            ("xml", "hash-old"),
+            ("xml", "hash-new"),
+        ]
+        artifacts = SimpleNamespace(search_text="stale")
+        build = BuildAttemptResult(
+            ok=True, qualified_name=qn, artifacts=artifacts,
+            provider="test", model="test", input_tokens=1, output_tokens=1,
+            total_tokens=2, cost_amount=0.0, cost_unit="USD",
+            cost_source="test", duration_ms=1,
+        )
+        with (
+            mock.patch(
+                "incremental.state.IncrementalLoadingState", return_value=state,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.get_generation_object_by_qn",
+                return_value={
+                    "qualified_name": qn,
+                    "config_name": "Config",
+                    "category": "Документы",
+                    "name": "Заказ",
+                },
+            ),
+            mock.patch(
+                "object_summary.llm.get_object_summary_llm", return_value=object(),
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline._flush_llm_attempt_metrics",
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.build_summary_artifacts",
+                return_value=build,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.write_summary_artifacts",
+            ) as write,
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.publish_summary_atomic",
+            ) as publish,
+        ):
+            result = _run_single_object_summary_job_owned(
+                None,
+                project_name="TEST",
+                qualified_name=qn,
+                action="create",
+                embed=False,
+            )
+
+        self.assertEqual("object_changed_during_generation", result.error)
+        write.assert_not_called()
+        publish.assert_not_called()
+        state.close.assert_called_once()
+
+    def test_local_hash_read_failure_fails_closed(self) -> None:
+        qn = "TEST/Config/Документы/Заказ"
+        state = mock.Mock()
+        state.get_object_hash_by_qn.side_effect = [
+            ("xml", "hash-old"),
+            RuntimeError("sqlite busy"),
+        ]
+        build = BuildAttemptResult(
+            ok=True, qualified_name=qn,
+            artifacts=SimpleNamespace(search_text="stale"),
+            provider="test", model="test", input_tokens=1, output_tokens=1,
+            total_tokens=2, cost_amount=0.0, cost_unit="USD",
+            cost_source="test", duration_ms=1,
+        )
+        with (
+            mock.patch(
+                "incremental.state.IncrementalLoadingState", return_value=state,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.get_generation_object_by_qn",
+                return_value={
+                    "qualified_name": qn,
+                    "config_name": "Config",
+                    "category": "Документы",
+                    "name": "Заказ",
+                },
+            ),
+            mock.patch(
+                "object_summary.llm.get_object_summary_llm", return_value=object(),
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline._flush_llm_attempt_metrics",
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.build_summary_artifacts",
+                return_value=build,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.write_summary_artifacts",
+            ) as write,
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.publish_summary_atomic",
+            ) as publish,
+        ):
+            result = _run_single_object_summary_job_owned(
+                None,
+                project_name="TEST",
+                qualified_name=qn,
+                action="create",
+                embed=False,
+            )
+
+        self.assertEqual("changed", result.error_class)
+        write.assert_not_called()
+        publish.assert_not_called()
+        state.close.assert_called_once()
+
+    def test_refresh_change_before_publish_restores_archive(self) -> None:
+        qn = "TEST/Config/Документы/Заказ"
+        state = mock.Mock()
+        state.get_object_hash_by_qn.side_effect = [
+            ("xml", "hash-old"),
+            ("xml", "hash-old"),
+            ("xml", "hash-new"),
+        ]
+        archive = Path(self.tmp.name) / "freshness-archive"
+        archive.mkdir()
+        for name in ("profile.toon", "summary.json", "summary.md", "meta.json"):
+            (archive / name).write_text("old", encoding="utf-8")
+        build = BuildAttemptResult(
+            ok=True, qualified_name=qn,
+            artifacts=SimpleNamespace(search_text="stale"),
+            provider="test", model="test", input_tokens=1, output_tokens=1,
+            total_tokens=2, cost_amount=0.0, cost_unit="USD",
+            cost_source="test", duration_ms=1,
+        )
+        with (
+            mock.patch(
+                "incremental.state.IncrementalLoadingState", return_value=state,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.get_generation_object_by_qn",
+                return_value={
+                    "qualified_name": qn,
+                    "config_name": "Config",
+                    "category": "Документы",
+                    "name": "Заказ",
+                },
+            ),
+            mock.patch(
+                "object_summary.llm.get_object_summary_llm", return_value=object(),
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline._flush_llm_attempt_metrics",
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.os_storage.object_dir",
+                return_value=Path(self.tmp.name) / "object",
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.os_storage.archive_summary_files",
+                return_value=archive,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.build_summary_artifacts",
+                return_value=build,
+            ),
+            mock.patch(
+                "graphdb.object_summary_pipeline.write_summary_artifacts",
+                return_value=Path(self.tmp.name) / "object" / "summary.json",
+            ) as write,
+            mock.patch(
+                "graphdb.object_summary_pipeline.os_storage."
+                "restore_summary_files_from_archive",
+                return_value=4,
+            ) as restore,
+            mock.patch(
+                "graphdb.object_summary_pipeline.q.publish_summary_atomic",
+            ) as publish,
+        ):
+            result = _run_single_object_summary_job_owned(
+                None,
+                project_name="TEST",
+                qualified_name=qn,
+                action="refresh",
+                embed=False,
+            )
+
+        self.assertEqual("object_changed_during_generation", result.error)
+        write.assert_called_once()
+        restore.assert_called_once_with(
+            archive, Path(self.tmp.name) / "object",
+        )
+        publish.assert_not_called()
+        state.close.assert_called_once()
+
+    def test_local_state_closes_on_success_build_and_publish_failure(self) -> None:
+        qn = "TEST/Config/Документы/Заказ"
+        successful_build = BuildAttemptResult(
+            ok=True, qualified_name=qn,
+            artifacts=SimpleNamespace(search_text="fresh"),
+            provider="test", model="test", input_tokens=1, output_tokens=1,
+            total_tokens=2, cost_amount=0.0, cost_unit="USD",
+            cost_source="test", duration_ms=1,
+        )
+        failed_build = BuildAttemptResult(
+            ok=False, qualified_name=qn, artifacts=None,
+            provider="test", model="test", input_tokens=1, output_tokens=0,
+            total_tokens=1, cost_amount=0.0, cost_unit="USD",
+            cost_source="test", duration_ms=1,
+            error="invalid", error_class="object",
+        )
+        cases = (
+            ("success", successful_build, None, True),
+            ("build", failed_build, None, False),
+            ("publish", successful_build, RuntimeError("neo4j down"), False),
+        )
+        for label, build, publish_error, expected_ok in cases:
+            with self.subTest(label=label):
+                state = mock.Mock()
+                state.get_object_hash_by_qn.return_value = ("xml", "hash-1")
+                with (
+                    mock.patch(
+                        "incremental.state.IncrementalLoadingState",
+                        return_value=state,
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline.q."
+                        "get_generation_object_by_qn",
+                        return_value={
+                            "qualified_name": qn,
+                            "config_name": "Config",
+                            "category": "Документы",
+                            "name": "Заказ",
+                        },
+                    ),
+                    mock.patch(
+                        "object_summary.llm.get_object_summary_llm",
+                        return_value=object(),
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline."
+                        "_flush_llm_attempt_metrics",
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline."
+                        "build_summary_artifacts",
+                        return_value=build,
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline."
+                        "write_summary_artifacts",
+                        return_value=Path(self.tmp.name) / "summary.json",
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline.q."
+                        "publish_summary_atomic",
+                        side_effect=publish_error,
+                    ),
+                    mock.patch(
+                        "graphdb.object_summary_pipeline.logger.exception",
+                    ),
+                ):
+                    result = _run_single_object_summary_job_owned(
+                        None,
+                        project_name="TEST",
+                        qualified_name=qn,
+                        action="create",
+                        embed=False,
+                    )
+
+                self.assertEqual(expected_ok, result.ok)
+                state.close.assert_called_once()
 
 
 if __name__ == "__main__":

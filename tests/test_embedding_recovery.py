@@ -300,9 +300,44 @@ class ScheduledEmbeddingRecoveryTests(unittest.TestCase):
         ):
             self.assertTrue(scheduler._cycle(state))
 
-        full_pass.assert_not_called()
-        routine_pass.assert_called_once()
-        metadata_pass.assert_called_once()
+        full_pass.assert_called_once()
+        routine_pass.assert_not_called()
+        metadata_pass.assert_not_called()
+
+    def test_partial_sync_is_propagated_to_object_summary_gate(self) -> None:
+        settings_obj = _settings(object_summary_enabled=True)
+        index_status.init_from_settings(settings_obj)
+        scheduler, _, state, report = self._scheduler_fixture(settings_obj)
+        report.errors = ["metadata failed"]
+        sync = mock.Mock()
+        sync.run.return_value = report
+
+        with (
+            mock.patch.object(
+                scheduler_module, "MetadataIncrementalSync", return_value=sync,
+            ),
+            mock.patch.object(
+                scheduler,
+                "_run_artifact_phases",
+                return_value=(set(), set(), False, None),
+            ),
+            mock.patch.object(
+                scheduler, "_run_post_sync_object_summary_pass",
+            ) as summary_pass,
+        ):
+            self.assertTrue(scheduler._cycle(state))
+
+        summary_pass.assert_called_once_with(
+            state,
+            report,
+            graph_complete_for_summary=False,
+            embedding_availability=None,
+        )
+        incremental = index_status.build_status_payload()["background_tasks"][
+            "INCREMENTAL"
+        ]
+        self.assertEqual("failed", incremental["status"])
+        self.assertEqual("partial_failure", incremental["error_code"])
 
 
 class VectorRecoveryCompletionTests(unittest.TestCase):
@@ -431,6 +466,74 @@ class VectorRecoveryCompletionTests(unittest.TestCase):
             "embedding:routine_metadata",
             runtime_state.get_degraded_reasons(),
         )
+        self.assertEqual(
+            (True, False), _embedding_recovery_targets(self.settings_obj)
+        )
+
+    def test_routine_failure_is_not_masked_by_clean_metadata_phase(self) -> None:
+        availability = EmbeddingAvailability(
+            enabled=True, available=True, dimension=4096,
+        )
+        indexer = VectorIndexer(
+            object(), embedding_availability=availability,
+        )
+        routine_failed = SimpleNamespace(
+            had_error=True,
+            outage_exhausted=False,
+            outage_reason="",
+            total_failed=1,
+            total_processed=0,
+            total=1,
+            deferred=1,
+        )
+        metadata_complete = SimpleNamespace(
+            had_error=False,
+            outage_exhausted=False,
+            outage_reason="",
+            total_failed=0,
+            total_processed=1,
+            total=1,
+            deferred=0,
+        )
+
+        with (
+            mock.patch.object(
+                vector_indexer.settings,
+                "enable_routine_description_embedding",
+                True,
+            ),
+            mock.patch.object(
+                vector_indexer.settings,
+                "enable_metadata_description_embedding",
+                True,
+            ),
+            mock.patch.object(
+                indexer, "_check_vector_index_exists", return_value=True,
+            ),
+            mock.patch.object(
+                vector_indexer, "get_embedding_service", return_value=object(),
+            ),
+            mock.patch.object(
+                indexer, "_ensure_project_fingerprint", new=mock.AsyncMock(),
+            ),
+            mock.patch.object(
+                indexer,
+                "_index_routine_descriptions",
+                new=mock.AsyncMock(return_value=routine_failed),
+            ),
+            mock.patch.object(
+                indexer,
+                "_index_metadata_descriptions",
+                new=mock.AsyncMock(return_value=metadata_complete),
+            ),
+        ):
+            asyncio.run(indexer.start_indexing())
+
+        embedding = index_status.build_status_payload()["background_tasks"][
+            "EMBEDDING"
+        ]
+        self.assertEqual("failed", embedding["status"])
+        self.assertEqual("partial_failure", embedding["error_code"])
         self.assertEqual(
             (True, False), _embedding_recovery_targets(self.settings_obj)
         )
